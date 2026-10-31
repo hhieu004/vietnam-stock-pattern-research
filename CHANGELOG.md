@@ -79,6 +79,51 @@ Mutation check: all 13 new tests fail on the previous implementation (commit bd2
 
 Rerun: `python -m pytest -q -p no:cacheprovider -rs tests/` → **128 passed, 4 skipped** (same environment as below).
 
+### Second review corrections (GPT-6 follow-up review of 188e6fa)
+
+1. **Blocker: a SQLite WAL sidecar defeated the SHA-256 integrity check.**
+   - `sha256_file` and `reverify` hashed only the main `.sqlite` file. A committed transaction in an active `-wal` file changed the rows that a `mode=ro` connection sees, while the main file's SHA-256 stayed the same.
+   - Reproduced here on synthetic data before the fix: a WAL-mode input passed `validate_input`, the main SHA-256 was unchanged after INSERT+COMMIT, and `raw_copy_until` copied the WAL-only row.
+   - Fix in `hoseguard/manifest.py`: new `check_sqlite_snapshot()`. It requires rollback-journal format (header bytes 18–19 = 1/1) and no `-wal`, `-shm` or `-journal` sidecar (dangling symlinks included). It runs in `validate_input` (before and after the content checks, followed by a SHA-256 re-check), in `reverify` (before and after every copy) and in `make_entry`.
+   - All guard SQLite reads now use `mode=ro&immutable=1`, so they read only the main file's bytes. `raw_copy_until` reads through `sqlite_snapshot_connect()`.
+   - Data-owner procedure documented: `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;`, then close all connections.
+2. **Crash-recovery logging semantics (non-blocking).** The single `copied` record from the first correction round is replaced by a two-phase record:
+   - `prepared` (fsynced, carries a fresh `copy_id`, which is also stored in `guard_provenance`);
+   - `os.replace` (the commit point);
+   - directory fsync;
+   - `committed`.
+
+   Behaviour on failure:
+   - Failures before the commit point leave `dest` unchanged and append `aborted`.
+   - A failure after the commit point raises the new `AccessLogIncomplete` (`dest` **was** replaced).
+   - The log + rename pair is documented as **not** crash-atomic.
+   - The new `reconcile_access_log(append=False)` resolves unmatched `prepared` records from the destination's `copy_id` as `committed_unlogged` or `not_at_destination`.
+   - A crash can leave a hidden `.partial` file; it is never at the destination name and is not removed automatically.
+
+Tests:
+- New `tests/test_guard_sqlite_snapshot.py` has 19 tests. They cover:
+  - a WAL-mode input, including when checkpointed;
+  - the reviewer's scenario (active WAL, unchanged main SHA-256);
+  - a WAL write after validation, and one during the copy;
+  - an immutable connection ignoring WAL content;
+  - sidecars present at validation, or appearing after it, for each of `-wal`, `-shm` and `-journal`;
+  - a dangling sidecar symlink;
+  - `make_entry` refusals;
+  - acceptance after the documented checkpoint procedure;
+  - deterministic crash simulation in a subprocess (`os._exit`) before and after the rename, with the destination absent or existing;
+  - `AccessLogIncomplete`;
+  - a superseded destination.
+- Existing tests are updated from `copied` to `prepared`/`committed`.
+
+Mutation check against 188e6fa: 8 of the 9 WAL and sidecar tests fail.
+- The WAL-mode validation tests and the reviewer's scenario (1 + 1) fail.
+- All six sidecar tests fail.
+- The "switch to WAL after validation" test already passed on 188e6fa, because switching to WAL rewrites the main-file header and changes its SHA-256. The gap was a WAL-mode input that was already in WAL mode when validated, and sidecars.
+
+Rerun: `python -m pytest -q -p no:cacheprovider -rs tests/` → **147 passed, 4 skipped**. The two consistency/snapshot test files were repeated 3× and passed 32/32 each time. SQLite library version: 3.53.1.
+
+Note: the "status `copied`" wording in the first correction round above describes the state at 188e6fa. It is superseded by the two-phase records.
+
 ### Behaviour change for legacy scripts (intentional, fail-closed)
 - `scripts/phase3a1_qa.py` calls `raw_copy_until(cut, dest)` without a validated source, so it now raises `InputRejected`.
 - `scripts/phase3a1_build.py` calls `read_es(path, …)` with a bare path, so it now raises `InputRejected`.
@@ -95,7 +140,7 @@ Python 3.13.18 in a scratch venv with numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, s
 python -m pytest -q -p no:cacheprovider -rs tests/
 ```
 
-Result at the first PR 1 commit: **115 passed, 4 skipped** (the four archival tests that need excluded artefacts). After the review corrections: **128 passed, 4 skipped**.
+Result at the first PR 1 commit: **115 passed, 4 skipped** (the four archival tests that need excluded artefacts). After the first review corrections: **128 passed, 4 skipped**. After the second: **147 passed, 4 skipped**.
 
 Mutation check: the pre-PR `check_cutoff`, under its real 2023-12-29 policy, accepted 24 of the 30 invalid cutoffs in the test list, including `None`, `""`, `"NaT"` and NaN.
 

@@ -50,30 +50,45 @@ Each step raises `InputRejected` and stops at the first failure.
 | 1 | The manifest is a regular file (not a symlink) and valid JSON. Its `manifest_version` is 1 and its `research_cutoff` equals the policy cutoff. |
 | 2 | The entry has every required field, a known kind (`sqlite` or `csv`), and safe identifiers. Its declared dates are ISO, with `min_date ≤ max_date` and **`max_date ≤ 2023-12-29`**. |
 | 3 | The path is relative, with no `..`, no `~` and no backslash. It must resolve (symlinks followed) inside `HOSE_DATA_DIR` and be a regular file. |
-| 4 | The byte size and SHA-256 equal the manifest. |
-| 5 | Schema: the SQLite table columns, or the CSV header, equal the declared `columns` in the same order. CSV rows must have the declared width. |
-| 6 | Every date value is present, text, and an ISO calendar date. No value is after the research cutoff. The row count and the min/max dates equal the manifest. |
+| 4 | For SQLite: the file is a closed, self-contained snapshot. Its header says rollback-journal format (bytes 18–19 = 1/1; WAL mode is 2/2), and there is no `-wal`, `-shm` or `-journal` sidecar file, including dangling symlinks. This is checked before and after the content checks. |
+| 5 | The byte size and SHA-256 equal the manifest. For SQLite they are re-checked after the content checks. |
+| 6 | Schema: the SQLite table columns, or the CSV header, equal the declared `columns` in the same order. CSV rows must have the declared width. |
+| 7 | Every date value is present, text, and an ISO calendar date. No value is after the research cutoff. The row count and the min/max dates equal the manifest. |
 
-SQLite checks run as SQL aggregates over the date column, so no price row is returned to Python. CSV checks stream the file line by line, keep nothing, and stop at the first violation.
+SQLite checks run as SQL aggregates over the date column, so no price row is returned to Python.
+
+### Why WAL-mode inputs are refused
+
+In WAL mode, a committed transaction can live in the `-wal` sidecar. A normal read-only connection sees those rows while the main file's bytes, and hence its SHA-256, are unchanged (GPT-6 review, reproduced in `tests/test_guard_sqlite_snapshot.py`). The guard therefore enforces three things:
+1. It accepts only rollback-format files with no sidecars, so the SHA-256 of the main file pins every row.
+2. It reads them through `mode=ro&immutable=1` connections, which read only the main file's bytes (a test confirms this with SQLite 3.53.1).
+3. It re-checks the format, the sidecars and the SHA-256 immediately before and after every copy.
+
+A switch to WAL mode after validation rewrites the header, so the SHA-256 changes; a sidecar appearing after validation is also refused. CSV checks stream the file line by line, keep nothing, and stop at the first violation.
 
 ## Readers
 
 - **`raw_copy_until(cutoff, dest, source)`** follows these steps:
-  1. It validates the cutoff first, refuses a destination inside the data directory, and refuses an input without a `source_file` column.
-  2. It re-checks the SHA-256 of the source.
-  3. It copies the `date <= cutoff` rows into a **unique temporary file** (`tempfile.mkstemp`, one per call) next to `dest`.
-  4. It verifies the copy and re-checks the source again.
-  5. It writes the access record with status `copied` and fsyncs it.
-  6. Only then does it move the temporary file onto `dest` atomically.
+  1. It validates the cutoff, refuses a destination inside the data directory, and refuses an input without a `source_file` column.
+  2. It re-checks the source: SHA-256, SQLite format and absence of sidecars.
+  3. It copies the `date <= cutoff` rows through an immutable read-only connection into a **unique temporary file** (`tempfile.mkstemp`, one per call) next to `dest`. It then verifies the copy and re-checks the source again.
+  4. It appends a `prepared` access record, carrying a fresh `copy_id`, and fsyncs it. The same `copy_id` is stored in the copy's `guard_provenance`.
+  5. `os.replace(tmp, dest)`. **This is the commit point.**
+  6. It fsyncs the directory, then appends a `committed` record with the same `copy_id` and fsyncs it.
 
-  The outcome is all-or-nothing:
-  - **Success:** `dest` holds the verified copy, and the log has a `copied` record.
-  - **Any exception, including an access log that cannot be written:** the temporary file is deleted and `dest` is exactly as it was (absent, or unchanged).
-  - **Failure of the final move after logging:** a second record with status `aborted` is appended.
+  Guarantees:
+  - **Success:** `dest` holds the verified copy, and the log holds `prepared` and `committed` records with one `copy_id`.
+  - **Any exception in steps 1–5,** including an access log that cannot be written: the temporary file is deleted and `dest` is exactly as it was (absent, or unchanged). If `prepared` was already written, an `aborted` record is appended (best effort).
+  - **An exception in step 6** is raised as `AccessLogIncomplete`. It is the only exception after which `dest` **has** been replaced, and the message says so.
+  - Overlapping or concurrent calls in one process never share a temporary file. When several calls write the same `dest`, the last move wins, and the file is always one complete copy. An empty selection is refused.
 
-  Overlapping or concurrent calls in one process never share a temporary file. When several calls write the same `dest`, the last move wins, and the file is always one complete copy. An empty selection is refused.
+  **Crash semantics.** The log record and the rename together are **not** a crash-atomic transaction. A process or power failure between steps 4 and 6 leaves a `prepared` record without a terminal record, and it may also leave the hidden `.partial` temporary file behind; a stray file never takes the destination name. `hoseguard.reconcile_access_log(append=False)` resolves each unmatched `prepared` record by reading the destination read-only:
+  - `committed_unlogged`: `dest` exists and its `guard_provenance.copy_id` equals the record's `copy_id`;
+  - `not_at_destination`: otherwise. Either the copy never reached `dest`, or a later copy has since replaced it, in which case the earlier outcome can no longer be observed.
+
+  With `append=True`, a `reconciled` record is appended for each one. Leftover `.partial` files are not deleted automatically.
 - **`read_csv_until(source, cutoff, ...)`** / **`read_es(...)`** re-check the SHA-256 and parse dates strictly (`%Y-%m-%d`, errors raise). They keep rows up to the cutoff and log the read.
-- Every successful read appends a line to the access log (`HOSE_ACCESS_LOG`, default `outputs/access_log.jsonl`, git-ignored). The line records the input name, path, SHA-256, cutoff, row count and min/max date.
+- Every read appends an fsynced line to the access log (`HOSE_ACCESS_LOG`, default `outputs/access_log.jsonl`, git-ignored). The line records the input name, path, SHA-256, cutoff, row count, min/max date and status: `ok` for CSV reads; `prepared`, `committed`, `aborted` or `reconciled` for copies, which also carry `copy_id` and `dest`.
 
 ## Derivative format of a cutoff copy (`hoseguard.COPY_FORMAT = "hoseguard_cutoff_copy_v1"`)
 
@@ -81,7 +96,7 @@ SQLite checks run as SQL aggregates over the date column, so no price row is ret
 |---|---|
 | `prices` | The validated table: same schema, rows with `date <= cutoff`, original row order. |
 | `source_files` | **Reconstructed** from the copied rows as `(source_file TEXT PRIMARY KEY, n_rows INTEGER)`, with one row per distinct `prices.source_file`. Its `sum(n_rows)` equals the number of copied rows. The input's own `source_files` content is **not** copied, because it may describe rows after the cutoff; its original schema is also not kept. |
-| `guard_provenance` | Key/value record: format, input name, input SHA-256, manifest vintage and producer, table, cutoff, rows, min/max date, creation time, and a note that `source_files` was reconstructed. |
+| `guard_provenance` | Key/value record: format, `copy_id`, input name, input SHA-256, manifest vintage and producer, table, cutoff, rows, min/max date, creation time, and a note that `source_files` was reconstructed. |
 
 Other tables of the input are not copied.
 
@@ -109,6 +124,7 @@ Other tables of the input are not copied.
 ## Producing the manifest (data owner, outside the research environment)
 
 1. Trim the source to `date <= 2023-12-29` **before** copying it into the research data directory.
+   For SQLite, finish with `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;`, then close every connection. The file must have rollback format and no `-wal`, `-shm` or `-journal` sidecar; the helper and the guard refuse anything else.
 2. Run the helper, which also refuses any file containing a row after the cutoff:
 
    ```bash
@@ -123,5 +139,7 @@ The inputs and the open decisions about them (for example the vintage of CafeF `
 
 - `hoseguard` is a guard rail, not a sandbox. Code with file-system access can bypass it.
 - Several legacy modules still read files directly (`hoseqa.pipeline.run`, `hoseevents.panel.load_frame`, `hosefeat.obs.build_obs`, and the Phase 2/3 scripts). Fixing them is out of PR 1 scope; they are planned for later PRs.
-- The checksum is re-verified immediately before and after each read. A file swapped between those checks and the read itself is not detectable.
+- The checksum, SQLite format and sidecars are re-verified immediately before and after each read. A file swapped and then restored between those checks is not detectable.
+- Immutable SQLite connections assume the file does not change while it is open. A change during the read is detected by the post-read SHA-256 check, which makes the copy fail; the read itself does not prevent the change.
+- Writers in different processes are covered by unique temporary names, but only same-process overlap and threads are tested, plus single-process crash simulation.
 - The CSV validation pass reads every line of the file transiently. Pre-trimming is what keeps post-2023 rows out of the environment.

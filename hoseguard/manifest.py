@@ -193,8 +193,39 @@ def _check_dates(values_iter, name):
     return n, lo, hi
 
 
+SQLITE_MAGIC = b"SQLite format 3\x00"
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+def check_sqlite_snapshot(p: Path, name: str) -> None:
+    """Require a closed, self-contained SQLite file whose content is exactly its own bytes (so its SHA-256 pins
+    every row a reader can see): rollback-journal format (header bytes 18-19 == 1; WAL mode is 2) and no
+    -wal, -shm or -journal sidecar next to it. A committed transaction inside a -wal file, or a hot rollback
+    journal, would otherwise change what a reader sees without changing the main file's SHA-256.
+    Data owner: run `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;`, close every connection,
+    then compute the manifest."""
+    with open(p, "rb") as f:
+        head = f.read(100)
+    if len(head) < 100 or head[:16] != SQLITE_MAGIC:
+        raise InputRejected(f"{name}: not an SQLite 3 database file")
+    if head[18] != 1 or head[19] != 1:
+        raise InputRejected(f"{name}: SQLite file is in WAL mode or an unknown journal format (header write/read version "
+                            f"{head[18]}/{head[19]}, required 1/1); checkpoint it and set journal_mode=DELETE before manifesting")
+    side = [s for s in SQLITE_SIDECARS if Path(str(p) + s).exists() or Path(str(p) + s).is_symlink()]
+    if side:
+        raise InputRejected(f"{name}: SQLite sidecar file(s) {side} present; the input must be a closed, checkpointed single file")
+
+
 def _sqlite_ro(p: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"{p.as_uri()}?mode=ro", uri=True)
+    """Read-only, immutable connection: SQLite reads only the main file's bytes (no WAL, no journal, no locks).
+    Callers must have passed check_sqlite_snapshot (and the SHA-256 check) for `p`."""
+    return sqlite3.connect(f"{p.as_uri()}?mode=ro&immutable=1", uri=True)
+
+
+def sqlite_snapshot_connect(v: "ValidatedInput") -> sqlite3.Connection:
+    """Immutable read-only connection to a validated SQLite input (re-checks the snapshot conditions first)."""
+    check_sqlite_snapshot(v.path, v.name)
+    return _sqlite_ro(v.path)
 
 
 def _check_sqlite(p: Path, e: dict):
@@ -248,11 +279,17 @@ def validate_input(name: str, ddir: str | os.PathLike | None = None) -> Validate
         raise InputRejected(f"{name!r} is not listed in the manifest (allowed: {sorted(ent)})")
     e = ent[name]
     p = safe_path(d, e["path"])
+    if e["kind"] == "sqlite":
+        check_sqlite_snapshot(p, name)
     if p.stat().st_size != e["bytes"]:
         raise InputRejected(f"{name}: size {p.stat().st_size} != manifest {e['bytes']}")
     if sha256_file(p) != e["sha256"]:
         raise InputRejected(f"{name}: SHA-256 does not match the manifest")
     n, lo, hi = (_check_sqlite if e["kind"] == "sqlite" else _check_csv)(p, e)
+    if e["kind"] == "sqlite":
+        check_sqlite_snapshot(p, name)
+        if sha256_file(p) != e["sha256"]:
+            raise InputRejected(f"{name}: file changed during validation")
     if n != e["rows"]:
         raise InputRejected(f"{name}: {n} rows != manifest {e['rows']}")
     if n and (lo, hi) != (e["min_date"], e["max_date"]):
@@ -262,9 +299,15 @@ def validate_input(name: str, ddir: str | os.PathLike | None = None) -> Validate
 
 
 def reverify(v: ValidatedInput) -> None:
-    """Re-check the checksum immediately before reading (file must not have changed since validation)."""
+    """Re-check immediately before/after reading that the file is unchanged since validation: SHA-256 of the file
+    and, for SQLite, the snapshot conditions (rollback format, no -wal/-shm/-journal sidecar)."""
     if not isinstance(v, ValidatedInput):
         raise InputRejected(f"expected a ValidatedInput from hoseguard.validate_input, got {type(v).__name__}")
+    if v.kind == "sqlite" and v.path.is_file():
+        try:
+            check_sqlite_snapshot(v.path, v.name)
+        except InputRejected as e:
+            raise InputRejected(f"{v.name}: file changed after validation: {e}") from None
     if not v.path.is_file() or sha256_file(v.path) != v.sha256:
         raise InputRejected(f"{v.name}: file changed or disappeared after validation")
 
@@ -275,6 +318,7 @@ def make_entry(name: str, rel_path: str, ddir: str | os.PathLike, kind: str, dat
     d = data_dir(ddir)
     p = safe_path(d, rel_path)
     if kind == "sqlite":
+        check_sqlite_snapshot(p, name)
         con = _sqlite_ro(p)
         try:
             cols = [r[1] for r in con.execute(f'pragma table_info("{table}")')]

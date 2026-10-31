@@ -116,21 +116,27 @@ def test_final_move_failure_leaves_destination_unchanged_and_is_logged(raw, tmp_
         G.raw_copy_until("2015-09-30", dest, raw)
     assert (dest.read_bytes() == b"previous synthetic copy") if existing else not dest.exists()
     assert _leftovers(dest.parent) == []
-    assert [r["status"] for r in _log()] == ["copied", "aborted"]
+    assert [r["status"] for r in _log()] == ["prepared", "aborted"]
+    assert len({r["copy_id"] for r in _log()}) == 1
 
 
-def test_success_is_logged_before_destination_appears(raw, tmp_path, monkeypatch):
+def test_prepared_logged_before_and_committed_after_destination_appears(raw, tmp_path, monkeypatch):
     dest = tmp_path / "work/raw_until.sqlite"
-    seen = {}
+    seen = []
     real = G.log_access
 
     def spy(*a, **k):
-        seen["dest_existed_when_logged"] = dest.exists()
+        seen.append((k["status"], dest.exists()))
         return real(*a, **k)
     monkeypatch.setattr(G, "log_access", spy)
     G.raw_copy_until("2015-09-30", dest, raw)
-    assert seen == {"dest_existed_when_logged": False} and dest.exists()
-    assert [r["status"] for r in _log()] == ["copied"]
+    assert seen == [("prepared", False), ("committed", True)]
+    log = _log()
+    assert [r["status"] for r in log] == ["prepared", "committed"] and log[0]["copy_id"] == log[1]["copy_id"]
+    con = sqlite3.connect(dest)
+    assert dict(con.execute("select key, value from guard_provenance"))["copy_id"] == log[0]["copy_id"]
+    con.close()
+    assert G.reconcile_access_log() == []
 
 
 # ---------------------------------------------------------------- 2. unique temporary files
@@ -168,7 +174,8 @@ def test_overlapping_calls_same_destination(raw, tmp_path, monkeypatch):
     G.raw_copy_until("2015-09-30", dest, raw)                 # outer finishes last and wins
     assert state["nested"] and _rows(dest) == n_until("2015-09-30")
     assert _leftovers(dest.parent) == []
-    assert [r["cutoff"] for r in _log()] == ["2015-07-31", "2015-09-30"]
+    assert [(r["cutoff"], r["status"]) for r in _log()] == [("2015-07-31", "prepared"), ("2015-07-31", "committed"),
+                                                           ("2015-09-30", "prepared"), ("2015-09-30", "committed")]
 
 
 def test_concurrent_threads(raw, tmp_path):
@@ -194,7 +201,8 @@ def test_concurrent_threads(raw, tmp_path):
     con.close()
     assert n == int(rows) == n_until(cut)                    # a complete copy from exactly one call
     assert _leftovers(shared.parent) == []
-    assert sorted(r["status"] for r in _log()) == ["copied"] * len(jobs)
+    assert sorted(r["status"] for r in _log()) == ["committed"] * len(jobs) + ["prepared"] * len(jobs)
+    assert G.reconcile_access_log() == []
 
 
 # ---------------------------------------------------------------- 3. derivative format and verify_raw
