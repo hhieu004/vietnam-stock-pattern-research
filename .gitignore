@@ -1,0 +1,30 @@
+
+# Market datasets - do not commit
+data/
+datasets/
+raw_data/
+holdout/
+*.csv
+*.parquet
+*.sqlite
+*.sqlite3
+*.db
+*.zip
+*.xlsx
+*.pkl
+
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Generated outputs
+outputs/
+logs/
