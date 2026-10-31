@@ -1,0 +1,12 @@
+{
+  "created_at": "2026-10-31",
+  "source_archives": [
+    "hose_research_phase2b.zip",
+    "hose_research_phase2c.zip",
+    "hose_phase3a_infrastructure.zip",
+    "hose_phase3a1_integrity.zip"
+  ],
+  "source_policy": "Preserve original code bytes, exclude all outputs/ and all market datasets. No industry snapshot.",
+  "latest_source": "hose_phase3a1_integrity.zip",
+  "post2023_data_included": false
+}

@@ -1,0 +1,20 @@
+{
+  "_doc": "Tham so cho module Data Quality (Giai doan 0). Day la nguong KIEM TRA DU LIEU, khong phai nguong dinh nghia pha tang. Moi tham so 'auto' duoc uoc luong tu du lieu; tham so co dinh co ghi ly do trong 'justification'.",
+  "raw_db_path": "/home/claude/raw_full/CafeF_HOSE_full_raw.sqlite",
+  "out_dir": "/home/claude/hose_research/outputs",
+  "qa_db_name": "hose_qa.sqlite",
+  "expected": {"rows": 1453396, "symbols": 480, "dates": 4238},
+  "price_rounding_unit": {"value": 0.01, "justification": "adjusted_close co 0 dong >2 chu so thap phan (kiem tra tren toan bo 1.45 trieu dong); nghin VND => buoc lam tron 10 VND."},
+  "ratio_event_z": {"value": 1.01, "justification": "z = buoc nhay log(adj/close) chia cho can lam tron ly thuyet 0.5*unit/adj_t + 0.5*unit/adj_{t-1}. Tai z=1.0 co 72 truong hop nam dung bien lam tron x.xx5 (sai so dau phay dong, buoc am rat nho); tu z=1.01 den z=5 so su kien gan nhu khong doi (plateau 6195 -> 6144) nen chon 1.01."},
+  "ref_match_tol": {"value": "auto", "justification": "Nguong khop giua buoc dieu chinh CafeF va chenh lech gia tham chieu san (change_text): lay diem trung cua phan phoi log10|lrefgap+dlr| (phan phoi hai dinh)."},
+  "band_hist_step_pct": {"value": 0.05, "justification": "Do phan giai 0.05 diem % du nho de tach cum tran/san do lam tron buoc gia."},
+  "band_peak_ratio": {"value": 5.0, "justification": "Bin dinh phai cao gap >=5 lan nen trung vi trong cua so +-1 diem %. Do nhay bao cao trong summary."},
+  "band_peak_min_count_year": {"value": 10, "justification": "Toi thieu so quan sat/bin/nam de tranh dinh ngau nhien trong duoi thua."},
+  "band_min_years": {"value": 3, "justification": "Mot bien do 'quy che' phai lap lai >=3 nam; loai cac dinh le do gia rat thap/ tick lon."},
+  "missing_baseline_window": {"value": 21, "justification": "Cua so trailing (khong nhin tuong lai) ~1 thang giao dich cho so ma vang mat 'binh thuong' (tam ngung dai han). Do nhay: 11/21/63."},
+  "missing_alpha": {"value": 0.01, "justification": "Kiem dinh Poisson mot phia, hieu chinh Bonferroni tren so ngay."},
+  "mass_missing_share": {"value": 0.5, "justification": "Ngay thieu >50% universe khong the dung cho bat ky dac trung cat ngang nao; chi la muc phan tang (tier), khong anh huong viec gan co."},
+  "batch_alpha": {"value": 0.01, "justification": "Kiem dinh nhi thuc so loi OHLC trong ngay so voi ty le loi gop, Bonferroni tren so ngay."},
+  "redate_window_records": {"value": 5, "justification": "Tim cu nhay gia goc trong +-5 ban ghi quanh buoc CafeF bi bac bo; offset thuc te tim duoc bao cao trong adj_events (offset_records)."},
+  "nonhose_alpha": {"value": 0.01, "justification": "Kiem dinh nhi thuc so lan vuot bien do HOSE theo ma-nam, Bonferroni tren so ma-nam."}
+}

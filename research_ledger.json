@@ -1,0 +1,51 @@
+{
+ "ledger_version": "2026-10-31 (Phase 3A.1)",
+ "purpose": "Complete record of tests, decisions and adaptive choices. Entries are appended, never rewritten; corrections are added as new entries.",
+ "data_periods": {
+  "discovery": "2009-10-28 .. 2018-12-31 (event discovery in Phase 1; the Phase 2 walk-forward folds 2012-2018 also used it)",
+  "reused_development_challenge": "2019-01-01 .. 2023-12-29. Examined repeatedly in Phases 1B, 2A, 2B, 2C, 2D, 3A, in the 2019-2021 audit and in the six-stock benchmark review. It is NOT an untouched confirmation sample; a success there cannot establish independent predictive validity.",
+  "holdout": "2024-01-01 .. 2026-10-27, locked. Not used for model development, parameter choice or evaluation. It WAS loaded and processed by the Phase 0 QA build and carried in intermediate files (see holdout_access_audit). Opening it needs separate explicit authorization; completing any phase does not authorize it."
+ },
+ "entries": [
+  {"id": "P0", "date": "2026-10-28", "kind": "data quality", "data": "full CafeF file 2009-10-28..2026-10-27 (holdout included; read before the split was set)",
+   "decisions": ["QA layer with reason codes; parameters estimated on the full file (bands, tolerances, null years 2022-2026, adjustment steps)", "proposed split Discovery / walk-forward / holdout"],
+   "adaptive_choices": ["QA thresholds chosen from full-file distributions"], "tests": 0},
+  {"id": "P1", "date": "2026-10-28", "kind": "exploratory event discovery", "data": "Discovery < 2019",
+   "decisions": ["DC multi-scale grid (11 absolute, 8 volatility scales) and PELT kept as descriptive event definitions; no 'strong rise' threshold chosen"],
+   "findings": ["many scales show swing counts close to block-bootstrap nulls"], "adaptive_choices": ["scale grids", "surrogate families"], "tests": "descriptive, ~19 scales x 6 nulls"},
+  {"id": "P1B", "date": "2026-10-29", "kind": "exploratory precursors", "data": "2009-2023 catalogue (development years included)",
+   "adaptive_choices": ["precursor features", "horizons H = 22/43/67/105/146 from Discovery swing durations"], "tests": "many exploratory comparisons (not individually counted)"},
+  {"id": "P2A", "date": "2026-10-29", "kind": "exploratory walk-forward", "data": "2012-2023",
+   "tests": "10 delta-AUC (5 H x 2 learners) + structure matched lifts + attribution", "findings": ["structure adds +0.004..+0.012 AUC; not enough for a scanner"],
+   "adaptive_choices": ["k-means structures", "industry snapshot (current, not PIT)", "exchange membership v2 (uses later data for inferred transfers)"]},
+  {"id": "P2B", "date": "2026-10-29", "kind": "primary test", "hypothesis": "q10 leader, LR H22, frozen GO criteria", "data": "2012-2023",
+   "result": "NO-GO (criteria 2 and 3 failed)", "status": "closed", "tests": "1 primary + 16 robustness variants + ablation family of ~63 comparisons",
+   "adaptive_choices": ["target switched to continuous rank for diagnostics", "liquidity-transition lead found in the ablation"]},
+  {"id": "P2C", "date": "2026-10-29", "kind": "data recovery / sensitivity", "data": "2012-2023, EasyStock packages <= 2023",
+   "tests": "6 data versions x 2 targets x 2 horizons (descriptive)", "decisions": ["13 recovered HOSE securities", "H2C-1 pre-registered (v1.0, sha 9101cd8e...)"]},
+  {"id": "AUDIT19-21", "date": "2026-10-30", "kind": "frozen audit", "decisions": ["frozen before the benchmark list (manifest sha 10a878c0...)"]},
+  {"id": "BENCH6", "date": "2026-10-30", "kind": "descriptive benchmark review", "data": "CEO, DIG, BSI, VND, NKG, HSG (post-hoc winners)",
+   "note": "Knowledge of these 2020-2021 winners now exists in the research team; they must not be used for training, tuning or parameter choice."},
+  {"id": "P2D", "date": "2026-10-30", "kind": "primary test", "hypothesis": "H2C-1 liquidity transitions (prereg v1.1, sha 8da03eb2...; G4 erratum)", "data": "2012-2023",
+   "result": "NO-GO (G1, G2, G3 failed; G4, G5 passed)", "status": "closed permanently", "tests": "1 primary + 6 robustness"},
+  {"id": "P3A", "date": "2026-10-30", "kind": "infrastructure", "decisions": ["prediction eligibility separated", "exchange continuity", "HOSE/HNX universe X"],
+   "defects_found_later": ["X used full-calendar-year price-band fingerprints and later VNX reviews for HNX eligibility (not PIT) -> corrected in P3A.1",
+                           "truncation test started from the built universe -> replaced by end-to-end rebuild in P3A.1"],
+   "tests": "descriptive refit of frozen specifications; no new hypothesis"},
+  {"id": "P3B-v1", "date": "2026-10-30", "kind": "protocol draft", "result": "rejected (ASTRA review NO-GO accepted by the user 2026-10-31)", "status": "not run"},
+  {"id": "P3A.1", "date": "2026-10-31", "kind": "infrastructure remediation", "decisions": ["PIT membership engine", "end-to-end truncation test", "holdout access audit", "cutoff enforcement (hoseguard)"],
+   "tests": "no hypothesis test; frozen specification refit on the corrected universe for comparison only"}
+ ],
+ "multiple_testing_ledger": {
+  "primary_tests_failed": ["P2B q10 leader", "P2D H2C-1"],
+  "counted_secondary_comparisons": "~63 (P2B ablation) + 7 (P2D robustness) + 10 (P2A walk-forward)",
+  "uncounted_exploratory": "P1/P1B precursor and structure exploration (> 100 comparisons)",
+  "rule": "any future primary test must carry these counts into its correction and be pre-registered with numerical stop rules"
+ },
+ "stopping_conditions_in_force": [
+  "No new model search, pattern discovery or hypothesis test until the Phase 3A.1 deliverables are reviewed.",
+  "Closed hypotheses (P2B, H2C-1) are not re-specified or re-run.",
+  "Holdout access requires separate explicit authorization.",
+  "Any Phase 3B family that fails its pre-registered primary test is closed permanently; if all fail, the programme recommends stopping daily-HLCV early-detection research."
+ ]
+}

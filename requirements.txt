@@ -1,0 +1,7 @@
+# Minimal research runtime libraries; versions should be pinned by Claude Code after environment validation.
+numpy
+pandas
+scipy
+scikit-learn
+pyarrow
+pytest

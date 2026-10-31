@@ -1,0 +1,29 @@
+symbol,spell_exchange,spell_start,spell_end,date_precision,evidence_level,source_url,note,published
+ACB,HNX,,2020-12-08,day,search_snippet,https://thoibaotaichinhvietnam.vn/co-phieu-acb-len-san-hose-vao-ngay-912-31876.html,first HOSE session 9/12/2020; snippet 'lên sàn HOSE vào ngày 9/12',2020-12-08
+CTS,HNX,,2017-06-19,day,search_snippet,https://vnbusiness.vn/vietinbanksc-chinh-thuc-niem-yet-tren-hose-ngay-206-gia-tham-chieu-10950-dongcp.html,first HOSE session 20/6 (year from DB gap 2017),2017-06-19
+DGC,HNX,,2020-07-27,day,search_snippet,https://thitruongtaichinhtiente.vn/print/28418.html,"'Ngày 28/7, cổ phiếu APH và DGC chào sàn HOSE' (2020)",2020-07-27
+DBC,HNX,,2019-07-25,day,fetched,https://www.vietnamplus.vn/hon-91-trieu-co-phieu-cua-dabaco-chinh-thuc-duoc-dua-vao-giao-dich-post584601.vnp,first HOSE session 26/7/2019,2019-07-25
+VGC,HNX,,2019-05-28,day,fetched,https://vnbusiness.vn/vgc-sap-chinh-thuc-giao-dich-tren-hose.html,first HOSE session 29/5/2019; suspended 20-28/5/2019,2019-05-28
+VIX,HNX,,2021-01-07,day,search_snippet,https://vietnamfinance.vn/vix-chuyen-sang-giao-dich-tren-hose-vao-ngay-81-d59685.html,'VIX chuyển sang giao dịch trên HOSE vào ngày 8/1' (2021),2021-01-07
+PVP,UPCOM_OR_HNX,,2023-01-16,day,search_snippet,https://static2.vietstock.vn/vietstock/2023/1/17/20230117_1__tcbc_le_niem_yet_ctcp_van_tai_dau_khi_tbd_17_1.pdf,"HOSE press release, listing ceremony 17/1/2023; prior venue not verified",2023-01-16
+DC4,HNX,,2020-10-19,day,fetched,https://thoibaotaichinhvietnam.vn/30-trieu-co-phieu-dc4-chinh-thuc-chao-san-hose-26838.html,first HOSE session 20/10/2020,2020-10-19
+NHT,HNX_OR_UPCOM,,2021-11-09,day,fetched,https://thoibaotaichinhvietnam.vn/hon-154-trieu-co-phieu-nht-chao-san-hose-95199.html,first HOSE session 10/11/2021; prior venue not stated,2021-11-09
+SHB,HNX,,2021-10-10,day,search_snippet,https://thitruongtaichinhtiente.vn/tu-ngay-11-10-co-phieu-shb-chinh-thuc-giao-dich-tren-hose-37217.html,"'Từ ngày 11/10, cổ phiếu SHB chính thức giao dịch trên HOSE' (2021)",2021-10-10
+PGV,UPCOM_OR_HNX,,2022-02-09,day_pm1,fetched,https://static2.vietstock.vn/vietstock/2022/2/10/20220210_4. THÔNG CÁO BÁO CHÍ PGV.pdf,HOSE press release: listing ceremony 10/02/2022; first session 10 or 11/02,2022-02-09
+VND,HNX,,2017-08-17,day,fetched,https://baodautu.vn/co-phieu-vnd-cua-vndirect-se-giao-dich-tren-hose-tu-188-d67948.html,"last HNX session 11/8/2017, first HOSE session expected 18/8/2017",2017-08-17
+VND,HNX,2021-04-01,2021-08-27,approx_start,fetched,https://doanhnghiephoinhap.vn/4-co-phieu-dau-tien-chuyen-tu-hose-sang-hnx-chuan-bi-len-san.html,2021 temporary HOSE->HNX transfer (HOSE congestion; UBCK 713/UBCK-PTTT); article 23/03/2021 expects VND on HNX early April; return per 04/09/2021 article (attribution uncertain),2021-03-23
+BBC,HNX,2021-03-29,2021-08-27,day,fetched,https://doanhnghiephoinhap.vn/4-co-phieu-dau-tien-chuyen-tu-hose-sang-hnx-chuan-bi-len-san.html,2021 temporary transfer; first HNX 29/3/2021; last HNX 27/08/2021 (doanhnghiephoinhap 04/09/2021),2021-03-23
+SSC,HNX,2021-03-29,2021-08-27,day,fetched,https://doanhnghiephoinhap.vn/4-co-phieu-dau-tien-chuyen-tu-hose-sang-hnx-chuan-bi-len-san.html,2021 temporary transfer,2021-03-23
+ABT,HNX,2021-04-01,2021-08-27,day,fetched,https://doanhnghiephoinhap.vn/4-co-phieu-dau-tien-chuyen-tu-hose-sang-hnx-chuan-bi-len-san.html,2021 temporary transfer,2021-03-23
+VFG,HNX,2021-04-01,2021-08-27,day,fetched,https://doanhnghiephoinhap.vn/4-co-phieu-dau-tien-chuyen-tu-hose-sang-hnx-chuan-bi-len-san.html,2021 temporary transfer,2021-03-23
+THI,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer; start date not stated (take from DB gap),2021-09-04
+KHG,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+HAP,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+DXS,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+CAV,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+TVB,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+QBS,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+PAN,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+NSC,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+LAF,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
+BSI,HNX,,2021-08-27,end_only,fetched,https://doanhnghiephoinhap.vn/16-co-phieu-tro-lai-giao-dich-tren-san-hose.html,2021 temporary transfer,2021-09-04
