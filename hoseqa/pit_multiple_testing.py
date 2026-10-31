@@ -7,17 +7,27 @@ a policy object, and the chosen policy and its error-rate claim are written next
 A "test" is one assessed hypothesis (one session for the calendar test; one session x check for the batch test).
 Tests are numbered 1, 2, ... in time order, using only tests performed so far, so every threshold is point in time.
 
+All error-rate statements are NOMINAL. They hold only if each p-value is valid (super-uniform under its null
+hypothesis). That is NOT established for the QA tests: their nulls use estimated rates (MLE/Jeffreys snapshots,
+trailing medians), parametric models (Poisson for missing counts, binomial for error counts), and ignore
+cross-sectional and serial dependence and model misspecification.
+
 Policies offered (none is a default):
-  PerTestAlpha(alpha)                       threshold alpha for every test. Controls the per-test false-positive
-                                            rate only; NO family-wise error control.
-  FixedFamilyBonferroni(alpha, family_size) threshold alpha / family_size, family_size fixed in advance.
-                                            Bonferroni bounds the family-wise error rate by alpha over AT MOST
-                                            family_size tests; the claim is void once more tests are performed,
-                                            and every test is labelled within_declared_family True/False.
+  PerTestAlpha(alpha)                       threshold alpha for every test. Nominal per-test level only;
+                                            NO family-wise error control.
+  FixedFamilyBonferroni(alpha, family_size) Bonferroni threshold alpha / family_size, family_size fixed in advance.
+                                            Nominal/conditional: FWER <= alpha only if the p-values are valid and
+                                            the family is pre-specified. Tests beyond family_size are still
+                                            evaluated and may be flagged, but they are OUTSIDE the declared
+                                            inferential family (flag_scope 'flagged_outside_declared_family') and
+                                            must not be presented as confirmed findings.
   SeenSoFarBonferroni(alpha)                threshold alpha / k for the k-th test (the convention of the Phase 3A.1
                                             pit_artefact_days). Point in time, but NO family-wise error control: the
                                             thresholds sum to about alpha * ln(n), which exceeds alpha. Provided only
                                             for comparison with that legacy convention.
+
+Every decision carries a flag_scope: not_assessed | not_flagged | flagged_within_declared_family |
+flagged_outside_declared_family | flagged_no_family_claim.
 """
 from __future__ import annotations
 
@@ -44,7 +54,8 @@ class PerTestAlpha:
         _alpha(self.alpha)
 
     name = "per_test_alpha"
-    fwer_claim = "none: controls the per-test false-positive rate only, no family-wise error control"
+    fwer_claim = ("nominal per-test level alpha only, conditional on valid p-values (not established for these QA "
+                  "tests); no family-wise error control")
 
     def thresholds(self, test_index: np.ndarray) -> np.ndarray:
         return np.full(len(test_index), float(self.alpha))
@@ -70,8 +81,10 @@ class FixedFamilyBonferroni:
 
     @property
     def fwer_claim(self) -> str:
-        return (f"Bonferroni: family-wise error <= {self.alpha} over at most {self.family_size} tests declared in advance; "
-                "void for tests beyond the declared family (within_declared_family = False)")
+        return (f"nominal/conditional Bonferroni: family-wise error <= {self.alpha} over at most {self.family_size} "
+                "pre-specified tests ONLY IF every p-value is valid under its null, which is not established here "
+                "(estimated null rates, Poisson/binomial model assumptions, dependence, misspecification); tests "
+                "beyond the declared family are outside the inferential family and are not confirmed findings")
 
     def thresholds(self, test_index: np.ndarray) -> np.ndarray:
         return np.full(len(test_index), float(self.alpha) / self.family_size)
@@ -92,7 +105,8 @@ class SeenSoFarBonferroni:
 
     name = "seen_so_far_bonferroni"
     fwer_claim = ("none: threshold alpha/k for the k-th test; the thresholds sum to about alpha*ln(n) > alpha, so the "
-                  "family-wise error is NOT controlled (legacy pit_artefact_days convention, for comparison only)")
+                  "family-wise error is NOT controlled, even nominally (legacy pit_artefact_days convention, for "
+                  "comparison only)")
 
     def thresholds(self, test_index: np.ndarray) -> np.ndarray:
         k = np.asarray(test_index, dtype=float)
@@ -116,3 +130,18 @@ def require_policy(policy, what: str):
         raise PolicyRequired(f"{what}: an explicit multiple-testing policy is required "
                              f"({', '.join(p.__name__ for p in POLICIES)}); there is no default (decision D4 is open)")
     return policy
+
+
+SCOPES = ("not_assessed", "not_flagged", "flagged_within_declared_family", "flagged_outside_declared_family",
+          "flagged_no_family_claim")
+
+
+def flag_scope(policy, assessed: np.ndarray, flagged: np.ndarray, within: np.ndarray) -> np.ndarray:
+    """Inferential scope of each decision (see module docstring). `flagged` is ignored where not assessed."""
+    assessed = np.asarray(assessed, bool)
+    fl = np.asarray(flagged, bool) & assessed
+    if isinstance(policy, FixedFamilyBonferroni):
+        hit = np.where(np.asarray(within) == 1, SCOPES[2], SCOPES[3])
+    else:
+        hit = np.full(len(assessed), SCOPES[4])
+    return np.where(~assessed, SCOPES[0], np.where(fl, hit, SCOPES[1]))

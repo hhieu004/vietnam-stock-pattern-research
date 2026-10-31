@@ -37,6 +37,9 @@ CUTOFFS = {
     "batch_episode_2": "2013-10-02",
     "long_suspension_Q12_beyond_window": "2013-11-29",
     "delisting_not_yet_public_Q23": "2014-09-05",
+    "delisting_known_Q24": "2011-10-03",
+    "reentry_Q24": "2012-06-01",
+    "new_absence_after_reentry_Q24": "2013-04-15",
     "late": "2014-12-30",
 }
 
@@ -290,10 +293,104 @@ def test_duplicate_observations_rejected(panel):
 
 def test_gaps_split_by_pit_flags(full):
     cal, gaps, _, _ = full["fixed_family_bonferroni"]
-    assert (gaps.eff_gap == gaps.gap_sessions - gaps.gap_source_missing).all()
+    assert "eff_gap" not in gaps.columns                            # no plain scalar that could hide unknowns
+    res = gaps[gaps.gap_status == PC.GAP_RESOLVED]
+    assert (res.eff_gap_asof == res.gap_sessions - res.gap_source_missing).all() and (res.gap_unassessed == 0).all()
     assert (gaps.gap_source_missing <= gaps.gap_sessions).all() and (gaps.gap_unassessed <= gaps.gap_sessions).all()
+    assert (gaps.eff_gap_min <= gaps.eff_gap_max).all()
     q = gaps[(gaps.symbol == "Q03") & (gaps.date > "2011-04-15")].iloc[0]
-    assert q.eff_gap > 40                                          # the suspension is an effective gap
+    assert q.gap_status == PC.GAP_RESOLVED and q.eff_gap_asof > 40 and q.eff_gap_positive_asof is True or \
+        bool(q.eff_gap_positive_asof)
+
+
+# ---------------------------------------------------------------- unassessed sessions fail closed (review finding 2)
+
+def _burn_in_gap_panel():
+    """SYNTHETIC: 6 symbols every session; G is absent on sessions 1-3 (calendar burn-in: not assessed) and on
+    sessions 20-22 (assessed)."""
+    s = pd.bdate_range("2011-03-01", periods=40)
+    rows = [(f"B{k}", d) for k in range(6) for d in s]
+    rows += [("G", d) for i, d in enumerate(s) if i not in (1, 2, 3, 20, 21, 22)]
+    return pd.DataFrame(rows, columns=["symbol", "date"]), s
+
+
+def test_burn_in_gap_is_unresolved_and_fails_closed():
+    obs, s = _burn_in_gap_panel()
+    cal = PC.pit_calendar(obs, CAL_CFG, MT.PerTestAlpha(0.01))
+    assert cal.flag_source_missing.iloc[:5].isna().all()
+    gaps = PC.attach_gaps_pit(obs, cal)
+    g = gaps[gaps.symbol == "G"].set_index("date")
+    early, late = g.loc[s[4]], g.loc[s[23]]
+    assert early.gap_sessions == 3 and early.gap_unassessed == 3 and early.gap_status == PC.GAP_UNRESOLVED
+    assert pd.isna(early.eff_gap_asof) and pd.isna(early.eff_gap_positive_asof)
+    assert (early.eff_gap_min, early.eff_gap_max) == (0, 3)
+    assert late.gap_status == PC.GAP_RESOLVED and late.eff_gap_asof == 3 and bool(late.eff_gap_positive_asof)
+    assert gaps.set_index(["symbol", "date"]).on_source_missing_day.loc[("B0", s[0])] is pd.NA
+    with pytest.raises(PC.UnresolvedGapError):
+        PC.require_resolved_gaps(gaps)
+    PC.require_resolved_gaps(gaps[gaps.date > s[5]])                # resolved rows pass
+    with pytest.raises((ValueError, TypeError)):                    # silent coercion to "known" values fails
+        gaps.eff_gap_asof.to_numpy(dtype=np.int64)
+    with pytest.raises((ValueError, TypeError)):
+        gaps.eff_gap_positive_asof.to_numpy(dtype=bool)
+
+
+def test_partially_unassessed_gap_is_unresolved():
+    obs, s = _burn_in_gap_panel()
+    obs = obs[~((obs.symbol == "G") & obs.date.isin(s[4:8]))]      # gap now spans sessions 1-7: 1-4 not assessed
+    cal = PC.pit_calendar(obs, CAL_CFG, MT.PerTestAlpha(0.01))
+    g = PC.attach_gaps_pit(obs, cal).set_index(["symbol", "date"]).loc[("G", s[8])]
+    assert g.gap_sessions == 7 and g.gap_unassessed == 4 and g.gap_status == PC.GAP_UNRESOLVED
+    assert pd.isna(g.eff_gap_asof) and g.eff_gap_min == 3 and bool(g.eff_gap_positive_asof)
+
+
+# ---------------------------------------------------------------- delisting / re-entry episodes (review finding 1)
+
+def _mini(obs_idx, known_idx, W=3, n=10):
+    """SYNTHETIC minimal panel: background symbol BG every session; X observed at obs_idx; delistings of X known
+    (effective = public) at the sessions in known_idx."""
+    s = pd.bdate_range("2011-03-01", periods=n)
+    obs = pd.DataFrame([("BG", d) for d in s] + [("X", s[i]) for i in obs_idx], columns=["symbol", "date"])
+    dl = pd.DataFrame({"symbol": ["X"] * len(known_idx), "effective_date": [s[i] for i in known_idx],
+                       "public_date": [s[i] for i in known_idx]})
+    return obs, dl, PC.CalendarConfig(W, 3, 1, 0.5), s
+
+
+@pytest.mark.parametrize("obs_idx,known_idx,missing,reentry", [
+    ((0, 4, 6), (2,), [0, 1, 0, 0, 0, 1, 0, 1, 1, 1], [0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),        # reviewer example
+    ((0, 4, 8), (2, 6), [0, 1, 0, 0, 0, 1, 0, 0, 0, 1], [0, 0, 0, 0, 1, 0, 0, 0, 1, 0]),     # two episodes
+    ((3, 5), (1,), [0, 0, 0, 0, 1, 0, 1, 1, 1, 0], [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),          # known before first obs
+    ((0, 2, 4), (2,), [0, 1, 0, 1, 0, 1, 1, 1, 0, 0], [0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),       # observed on known day
+])
+def test_reentry_episodes_exact(obs_idx, known_idx, missing, reentry):
+    obs, dl, cfg, s = _mini(obs_idx, known_idx)
+    cal = PC.pit_calendar(obs, cfg, MT.PerTestAlpha(0.01), dl)
+    assert cal.n_missing_asof.tolist() == missing
+    assert cal.n_reentry_after_delisting.tolist() == reentry
+    for c in range(len(s)):                                          # prefix invariance at every session
+        assert_frame_equal(PC.pit_calendar(obs[obs.date <= s[c]], cfg, MT.PerTestAlpha(0.01), dl), upto(cal, s[c]))
+    for c in range(len(s) - 1):                                      # future re-entries/absences cannot revise
+        alt = pd.concat([obs[obs.date <= s[c]], pd.DataFrame({"symbol": "X", "date": s[c + 1:]})])
+        alt = alt.drop_duplicates()
+        assert_frame_equal(upto(PC.pit_calendar(alt, cfg, MT.PerTestAlpha(0.01), dl), s[c]), upto(cal, s[c]))
+
+
+def test_reentry_on_panel(panel):
+    """Q24: delisting known 2011-10-03 -> re-observed from 2012-06-01 -> absent 2013-04-01..30 (< W)."""
+    r = SM.EVENTS["reentry_after_delisting"]["Q24"]
+    md = SM.delistings()
+    cal = PC.pit_calendar(panel, CAL_CFG, MT.PerTestAlpha(0.01), md).set_index("date")
+    ref = PC.pit_calendar(panel[panel.symbol != "Q24"], CAL_CFG, MT.PerTestAlpha(0.01),
+                          md[md.symbol != "Q24"]).set_index("date")
+    contrib = (cal.n_missing_asof - ref.n_missing_asof).reindex(cal.index)
+    q = panel[panel.symbol == "Q24"].date
+    first_back = q[q >= r["reentry"]].min()
+    assert (contrib.loc[r["effective"]:pd.Timestamp(r["reentry"]) - pd.Timedelta(days=1)] == 0).all()
+    assert cal.n_reentry_after_delisting.loc[first_back] == 1 and cal.n_reentry_after_delisting.sum() == 1
+    absent = contrib.loc[r["absence"][0]:r["absence"][1]]
+    assert (absent == 1).all()                                       # new absence after re-entry counts as missing
+    assert (cal.n_expected_asof.loc[r["absence"][0]:r["absence"][1]]
+            == ref.n_expected_asof.loc[r["absence"][0]:r["absence"][1]] + 1).all()
 
 
 # ---------------------------------------------------------------- multiple-testing policy (no default)
@@ -321,8 +418,28 @@ def test_policy_thresholds_and_claims():
     assert np.allclose(MT.SeenSoFarBonferroni(0.05).thresholds(k), 0.05 / k)
     assert "NOT controlled" in MT.SeenSoFarBonferroni(0.05).fwer_claim
     assert "no family-wise" in MT.PerTestAlpha(0.05).fwer_claim
+    claim = f.fwer_claim
+    assert "nominal/conditional" in claim and "ONLY IF every p-value is valid" in claim and "not confirmed" in claim
+    assert "nominal" in MT.PerTestAlpha(0.05).fwer_claim and "conditional on valid p-values" in MT.PerTestAlpha(0.05).fwer_claim
     with pytest.raises(MT.PolicyRequired):
         MT.FixedFamilyBonferroni(0.05, 0)
+
+
+def test_flag_scope_marks_tests_outside_declared_family(panel):
+    small = MT.FixedFamilyBonferroni(0.01, 50)                       # family exhausted early in the sample
+    cal = PC.pit_calendar(panel, CAL_CFG, small, SM.delistings())
+    batch, _ = PC.pit_batch_days(panel, FIT_CFG, small)
+    for t, flag in ((cal, "flag_source_missing"), (batch, "flagged")):
+        assert set(t.flag_scope) <= set(MT.SCOPES)
+        assert (t.flag_scope[t[flag].isna()] == "not_assessed").all()
+        hit = t[t[flag].fillna(False).astype(bool)]
+        assert (hit.flag_scope == np.where(hit.within_declared_family == 1, "flagged_within_declared_family",
+                                           "flagged_outside_declared_family")).all()
+        assert (t[t[flag].eq(False).fillna(False).astype(bool)].flag_scope == "not_flagged").all()
+    assert (cal.flag_scope == "flagged_outside_declared_family").any()     # later injected episodes
+    assert (batch.flag_scope == "flagged_outside_declared_family").any()
+    pt = PC.pit_calendar(panel, CAL_CFG, MT.PerTestAlpha(0.01))
+    assert set(pt.flag_scope[pt.flag_source_missing.fillna(False).astype(bool)]) == {"flagged_no_family_claim"}
 
 
 def test_policy_recorded_on_every_decision(full):

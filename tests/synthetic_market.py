@@ -29,6 +29,9 @@ EVENTS = {
     "silent_exits": {"Q20": "2011-08-31", "Q21": "2013-06-28"},
     "delisted_with_metadata": {"Q22": ("2012-03-30", "2012-04-02", "2012-03-15"),   # last trade, effective, public
                                "Q23": ("2014-08-29", "2014-09-01", "2014-09-10")},
+    # delisting (dated metadata) -> later re-observation -> new absence; venue eligibility is NOT implied
+    "reentry_after_delisting": {"Q24": {"last_trade": "2011-09-30", "effective": "2011-10-03", "public": "2011-09-20",
+                                        "reentry": "2012-06-01", "absence": ("2013-04-01", "2013-04-30")}},
 }
 
 
@@ -44,6 +47,11 @@ def make_panel(seed: int = 7) -> pd.DataFrame:
         if s in E["delisted_with_metadata"]:
             end = pd.Timestamp(E["delisted_with_metadata"][s][0])
         days = SESSIONS[(SESSIONS >= start) & (SESSIONS <= end)]
+        if s in E["reentry_after_delisting"]:
+            r = E["reentry_after_delisting"][s]
+            a, b = (pd.Timestamp(x) for x in r["absence"])
+            days = days[((days <= pd.Timestamp(r["last_trade"])) | (days >= pd.Timestamp(r["reentry"])))
+                        & ((days < a) | (days > b))]
         if s in E["suspensions"]:
             a, b = (pd.Timestamp(x) for x in E["suspensions"][s])
             days = days[(days < a) | (days > b)]
@@ -81,8 +89,11 @@ def make_panel(seed: int = 7) -> pd.DataFrame:
 
 
 def delistings() -> pd.DataFrame:
-    return pd.DataFrame([{"symbol": s, "effective_date": pd.Timestamp(e), "public_date": pd.Timestamp(p)}
-                         for s, (_, e, p) in EVENTS["delisted_with_metadata"].items()])
+    rows = [{"symbol": s, "effective_date": pd.Timestamp(e), "public_date": pd.Timestamp(p)}
+            for s, (_, e, p) in EVENTS["delisted_with_metadata"].items()]
+    rows += [{"symbol": s, "effective_date": pd.Timestamp(r["effective"]), "public_date": pd.Timestamp(r["public"])}
+             for s, r in EVENTS["reentry_after_delisting"].items()]
+    return pd.DataFrame(rows)
 
 
 def perturb_after(df: pd.DataFrame, cutoff, seed: int = 99) -> pd.DataFrame:

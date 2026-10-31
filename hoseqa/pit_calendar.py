@@ -9,10 +9,17 @@ Sessions are the distinct observed dates (as in the legacy code). Session index 
 
 Coverage (replaces 'in span' = first <= t <= LAST record, which used each symbol's final observation):
   recent(i)    symbols whose previous observation is at a session j with i - W <= j < i, W = active_window_sessions
-  delisted     a symbol leaves the expected set from the first session dated >= max(effective_date, public_date)
-               of a dated delisting record (optional metadata; nothing is assumed without it)
-  n_expected   recent(i) not delisted, plus symbols present at i that are not recent (new / returning)
-  n_missing    recent, not delisted, not present at i
+  delisted     a dated delisting record (optional metadata) becomes known at the first session dated
+               >= max(effective_date, public_date); it ends the coverage of every EARLIER observation of the
+               symbol from that session on (nothing is assumed without metadata)
+  re-entry     an observation made on or after a known delisting is a re-entry: it is present on its own session
+               and starts a new coverage episode under the same W-session rule (it is not cut by the earlier
+               delisting; a later delisting record ends it). Re-entry only resumes SOURCE-COVERAGE expectation;
+               it says nothing about exchange membership or eligibility (not inferred here). Counted per
+               session in n_reentry_after_delisting. A future re-entry never changes earlier sessions.
+  n_expected   recent(i) within a live coverage episode, plus symbols present at i that are not recent
+               (new / returning / re-entered)
+  n_missing    recent, coverage episode not ended by a known delisting, not present at i
 Assumption (explicit, configurable): a symbol absent for more than W sessions is no longer expected; a
 suspension longer than W sessions therefore stops counting as 'missing'. Without delisting metadata a delisted
 symbol counts as missing for W sessions.
@@ -40,7 +47,7 @@ import pandas as pd
 from scipy.stats import binom, poisson
 
 from .pit_calibration import STATUS_OK, CalibrationConfig, build_rate_snapshots, lookup, normalize_snapshots
-from .pit_multiple_testing import require_policy
+from .pit_multiple_testing import flag_scope, require_policy
 
 EPS = 1e-7
 OHLC_CHECKS = ("f_high_lt_low", "f_close_outside_hl", "f_open_outside_hl", "f_nonpositive_ohl")
@@ -72,8 +79,9 @@ def _sessions(obs: pd.DataFrame):
     return dates, di
 
 
-def _delist_index(delistings: pd.DataFrame | None, dates: np.ndarray) -> dict:
-    """symbol -> first session index from which the symbol is known to be delisted (effective and public)."""
+def _delist_known_index(delistings: pd.DataFrame | None, dates: np.ndarray) -> dict:
+    """symbol -> sorted array of session indices at which a delisting becomes known (first session dated
+    >= max(effective_date, public_date)). A symbol may have several delisting records (several episodes)."""
     if delistings is None or delistings.empty:
         return {}
     need = {"symbol", "effective_date", "public_date"}
@@ -86,10 +94,18 @@ def _delist_index(delistings: pd.DataFrame | None, dates: np.ndarray) -> dict:
             raise ValueError(f"delistings.{c} has missing dates; undated metadata cannot be used point in time")
     known = np.maximum(d.effective_date.to_numpy(), d.public_date.to_numpy())
     idx = np.searchsorted(dates, known)                 # first session dated >= known date
-    out = {}
-    for s, i in zip(d.symbol, idx):
-        out[s] = min(out.get(s, len(dates)), int(i))
-    return out
+    out: dict = {}
+    for s_, i_ in zip(d.symbol, idx):
+        out.setdefault(s_, []).append(int(i_))
+    return {k: np.array(sorted(v), dtype=np.int64) for k, v in out.items()}
+
+
+def _next_known_after(K: np.ndarray | None, d: int, n: int) -> int:
+    """First known-delisting session strictly after observation session d (n if none)."""
+    if K is None or not len(K):
+        return n
+    j = np.searchsorted(K, d, side="right")
+    return int(K[j]) if j < len(K) else n
 
 
 def pit_calendar(obs: pd.DataFrame, cfg: CalendarConfig, policy, delistings: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -111,9 +127,12 @@ def pit_calendar(obs: pd.DataFrame, cfg: CalendarConfig, policy, delistings: pd.
     gap_prev = np.r_[-1, d[1:] - d[:-1]]
     first = np.r_[True, sym[1:] != sym[:-1]]
     gap_prev[first] = -1
-    dl = _delist_index(delistings, dates)
-    stop = np.array([dl.get(s, n) for s in sym]) if dl else np.full(len(sym), n)
-    # recent(i): previous observation j with i - W <= j < i  ->  i in (j, min(j + W, next obs, delist)]
+    dl = _delist_known_index(delistings, dates)
+    # coverage episode of each observation: it ends at the first delisting known strictly after it, so an
+    # observation made on or after a known delisting (a re-entry) is not cut by that earlier delisting
+    stop = np.array([_next_known_after(dl.get(s_), int(x), n) for s_, x in zip(sym, d)]) if dl \
+        else np.full(len(sym), n)
+    # recent(i): previous observation j with i - W <= j < i  ->  i in (j, min(j + W, next obs, stop(j) - 1)]
     lo = d + 1
     hi = np.minimum(np.minimum(d + W, nxt), stop - 1)
     diff = np.zeros(n + 2, dtype=np.int64)
@@ -122,11 +141,19 @@ def pit_calendar(obs: pd.DataFrame, cfg: CalendarConfig, policy, delistings: pd.
     np.add.at(diff, hi[ok] + 1, -1)
     recent = np.cumsum(diff)[:n]
     present = np.bincount(d, minlength=n)
-    present_recent = np.bincount(d[(gap_prev >= 1) & (gap_prev <= W) & (d < stop)], minlength=n)
+    prev_stop = np.r_[n, stop[:-1]]                     # coverage end of the previous observation of the symbol
+    prev_stop[first] = n
+    covered = (gap_prev >= 1) & (gap_prev <= W) & (d < prev_stop)
+    present_recent = np.bincount(d[covered], minlength=n)
+    # re-entry: an observation made on or after a delisting that became known after the symbol's previous
+    # observation (for a first observation: any delisting known on or before it)
+    first_known = np.array([_next_known_after(dl.get(s_), -1, n) for s_ in sym]) if dl else np.full(len(sym), n)
+    reentry = np.where(first, first_known <= d, prev_stop <= d)
     n_missing = recent - present_recent
     n_expected = recent + (present - present_recent)
     cal = pd.DataFrame({"date": dates, "di": np.arange(n), "n_present": present, "n_recent": recent,
-                        "n_expected_asof": n_expected, "n_missing_asof": n_missing})
+                        "n_expected_asof": n_expected, "n_missing_asof": n_missing,
+                        "n_reentry_after_delisting": np.bincount(d[reentry], minlength=n)})
     cal["missing_share"] = np.where(n_expected > 0, n_missing / np.maximum(n_expected, 1), np.nan)
     base = pd.Series(n_missing, dtype=float).shift(1).rolling(cfg.baseline_window_sessions,
                                                               min_periods=cfg.baseline_min_sessions).median()
@@ -146,6 +173,7 @@ def pit_calendar(obs: pd.DataFrame, cfg: CalendarConfig, policy, delistings: pd.
     flag = pd.array(np.where(assessed, (pv < thr) & (n_missing > lam), False), dtype="boolean")
     flag[~assessed] = pd.NA
     cal["flag_source_missing"] = flag
+    cal["flag_scope"] = flag_scope(policy, assessed, flag.fillna(False).to_numpy(bool), wf)
     mass = cal.missing_share.to_numpy() >= cfg.mass_missing_share
     f = cal.flag_source_missing.fillna(False).to_numpy(bool)
     cal["missing_tier"] = np.where(~assessed, "NOT_ASSESSED", np.where(~f, "", np.where(mass, "MASS", "PARTIAL")))
@@ -153,9 +181,21 @@ def pit_calendar(obs: pd.DataFrame, cfg: CalendarConfig, policy, delistings: pd.
     return cal
 
 
+GAP_NONE, GAP_RESOLVED, GAP_UNRESOLVED = "no_gap", "resolved", "unresolved"
+
+
 def attach_gaps_pit(obs: pd.DataFrame, cal: pd.DataFrame) -> pd.DataFrame:
     """Gap to the previous record of the same symbol, split by the PIT calendar into source-missing sessions,
-    sessions that could not be assessed, and effective sessions (absent on days not flagged as source-missing).
+    sessions that could not be assessed (flag <NA>), and effective sessions (absent on days assessed as normal).
+
+    Fail-closed outputs (there is deliberately NO plain `eff_gap` column):
+      gap_status            'no_gap' | 'resolved' (every skipped session assessed) | 'unresolved' (>= 1 not assessed)
+      eff_gap_asof          nullable Int64: gap_sessions - gap_source_missing when resolved; <NA> when unresolved
+      eff_gap_min / _max    bounds: unassessed sessions counted as source-missing (min) or as effective (max)
+      eff_gap_positive_asof nullable boolean: True if eff_gap_min > 0, False if eff_gap_max == 0, else <NA>
+      on_source_missing_day nullable boolean: <NA> when the observation's own session was not assessed
+    Unassessed sessions are never silently treated as confirmed effective (or as source-missing) sessions;
+    consumers that need a decision must call require_resolved_gaps() or handle <NA> explicitly.
     Returns a copy of obs sorted by (symbol, date) with the gap columns added."""
     o = obs.copy()
     o["date"] = pd.to_datetime(o["date"])
@@ -164,21 +204,45 @@ def attach_gaps_pit(obs: pd.DataFrame, cal: pd.DataFrame) -> pd.DataFrame:
     di = np.searchsorted(cdates, o["date"].to_numpy())
     if (di >= len(cdates)).any() or (cdates[np.minimum(di, len(cdates) - 1)] != o["date"].to_numpy()).any():
         raise ValueError("calendar does not contain every observation date")
-    flagged = cal["flag_source_missing"].fillna(False).to_numpy(bool).astype(np.int64)
-    unassessed = cal["flag_source_missing"].isna().to_numpy().astype(np.int64)
+    fl = cal["flag_source_missing"].astype("boolean")
+    flagged = fl.fillna(False).to_numpy(bool).astype(np.int64)
+    unassessed = fl.isna().to_numpy().astype(np.int64)
     cf, cu = np.r_[0, np.cumsum(flagged)], np.r_[0, np.cumsum(unassessed)]
     sym = o.symbol.to_numpy()
     new = np.r_[True, sym[1:] != sym[:-1]]
     prev = np.r_[-1, di[:-1]]
     prev[new] = -1
     lo = np.maximum(prev + 1, 0)
+    gap = np.where(new, 0, di - prev - 1)
+    src = np.where(new, 0, cf[di] - cf[lo])
+    una = np.where(new, 0, cu[di] - cu[lo])
     o["first_record"] = new
-    o["gap_sessions"] = np.where(new, 0, di - prev - 1)
-    o["gap_source_missing"] = np.where(new, 0, cf[di] - cf[lo])
-    o["gap_unassessed"] = np.where(new, 0, cu[di] - cu[lo])
-    o["eff_gap"] = o.gap_sessions - o.gap_source_missing
-    o["on_source_missing_day"] = flagged[di].astype(bool)
+    o["gap_sessions"], o["gap_source_missing"], o["gap_unassessed"] = gap, src, una
+    o["gap_status"] = np.where(gap == 0, GAP_NONE, np.where(una > 0, GAP_UNRESOLVED, GAP_RESOLVED))
+    e = pd.array(gap - src, dtype="Int64")
+    e[una > 0] = pd.NA
+    o["eff_gap_asof"] = e
+    o["eff_gap_min"], o["eff_gap_max"] = gap - src - una, gap - src
+    pos = pd.array(o["eff_gap_min"].to_numpy() > 0, dtype="boolean")
+    pos[(o["eff_gap_min"].to_numpy() <= 0) & (o["eff_gap_max"].to_numpy() > 0)] = pd.NA
+    o["eff_gap_positive_asof"] = pos
+    own = pd.array(flagged[di].astype(bool), dtype="boolean")
+    own[unassessed[di].astype(bool)] = pd.NA
+    o["on_source_missing_day"] = own
     return o
+
+
+class UnresolvedGapError(ValueError):
+    """A gap contains sessions whose source-missing status could not be assessed."""
+
+
+def require_resolved_gaps(gaps: pd.DataFrame) -> pd.DataFrame:
+    """Fail-closed accessor for consumers that need confirmed effective gaps: raises if any row is unresolved."""
+    bad = gaps["gap_status"] == GAP_UNRESOLVED
+    if bad.any():
+        raise UnresolvedGapError(f"{int(bad.sum())} gaps include sessions not assessed (calibration burn-in); "
+                                 "their effective length is unknown")
+    return gaps
 
 
 def ohlc_error_flags(rows: pd.DataFrame) -> pd.DataFrame:
@@ -235,6 +299,7 @@ def pit_batch_days(rows: pd.DataFrame, cal_cfg: CalibrationConfig, policy) -> tu
     flag = pd.array(np.where(assessed, (ev > 0) & (pv < thr), False), dtype="boolean")
     flag[~assessed] = pd.NA
     t["flagged"] = flag
+    t["flag_scope"] = flag_scope(policy, assessed, flag.fillna(False).to_numpy(bool), wf)
     t["policy"] = policy.name
     t = t.rename(columns={"events": "n_errors", "trials": "n_traded"}).drop(columns="check_order")
     return t, snaps

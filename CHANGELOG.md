@@ -29,7 +29,7 @@ The new PIT functions are not yet wired into a pipeline, and end-to-end PIT vali
   - `pit_batch_days`: the error rate comes from the prior-year snapshot only, so the evaluation day's errors are excluded, and n is the number of traded rows.
   - `batch_flag_by_date`.
 - `tests/synthetic_market.py`: SYNTHETIC panel (2010–2014). It includes listings, silent exits, delistings with metadata, suspensions (one longer than the active window), sporadic absences, MASS and PARTIAL source-missing days, background and batch OHLC errors, and no-trade rows. It also provides `perturb_after`.
-- `tests/test_pit_calendar_calibration.py`: 95 tests over 14 cutoffs, covering:
+- `tests/test_pit_calendar_calibration.py`: 95 tests over 14 cutoffs at e2ecca1; 115 tests over 17 cutoffs after the review corrections. They cover:
   - prefix invariance (all three policies) and future-perturbation invariance;
   - snapshot dating, burn-in, append-only merge, invariant violations;
   - policy requirement and claims;
@@ -43,6 +43,33 @@ The new PIT functions are not yet wired into a pipeline, and end-to-end PIT vali
 
 ### Changed
 - `config/research_ledger.json`: entry `P3A.1-R2` appended.
+
+### Review corrections (GPT-6 review of e2ecca1)
+
+1. **Delisting/re-entry coverage defect** (`pit_calendar`).
+   - The defect: the earliest known delisting of a ticker cut the coverage of **all** its observations, so a re-observed ticker never re-entered the expected set. In the reviewer's example (W=3, observations at sessions 0, 4, 6, delisting known at 2), the missing count at session 5 was 0. It was reproduced before the fix.
+   - The fix: each observation's coverage now ends at the first delisting known **strictly after** it. An observation made on or after a known delisting is a re-entry and starts a new coverage episode. Several delisting records per symbol are supported, and a new column `n_reentry_after_delisting` is added.
+   - Re-entry resumes source-coverage expectation only. Exchange membership is not inferred.
+2. **Unassessed sessions could look like confirmed effective gaps** (`attach_gaps_pit`).
+   - The plain `eff_gap` column is removed. It is replaced by:
+     - `gap_status` (`no_gap`, `resolved` or `unresolved`);
+     - nullable `eff_gap_asof` (`<NA>` when unresolved);
+     - bounds `eff_gap_min` and `eff_gap_max`;
+     - nullable `eff_gap_positive_asof`.
+   - `on_source_missing_day` is now nullable.
+   - New fail-closed accessor `require_resolved_gaps()`, which raises `UnresolvedGapError`.
+3. **FWER wording** (`pit_multiple_testing`).
+   - Every claim is now explicitly nominal. Bonferroni is "nominal/conditional", holding only if the p-values are valid, which is not established here (estimated nulls, Poisson/binomial models, dependence, misspecification).
+   - A new `flag_scope` column on every decision marks flags outside the declared family as `flagged_outside_declared_family`, so they are not presented as confirmed findings.
+   - D4 and all calibration parameters remain unapproved.
+
+New tests (synthetic):
+- **Exact re-entry cases** (four of them): the reviewer's example, two episodes, a delisting known before the first observation, and an observation on the day a delisting becomes known. Each is checked for prefix invariance at every session, and against future re-observations that cannot revise earlier sessions.
+- **Panel scenario Q24:** delisting known 2011-10-03, then re-entry 2012-06-01, then a new absence in April 2013. Three new cutoffs at these boundaries enter the prefix and perturbation suites.
+- **Gaps:** a burn-in gap is unresolved and fails closed; a partially unassessed gap is unresolved.
+- **Flag scope:** flags outside the declared family are labelled.
+
+Mutation check: the e2ecca1 `pit_calendar.py` fails 9 of the targeted new tests, and the e2ecca1 stop rule alone fails 5 re-entry tests.
 
 ### Unchanged (verified by SHA-256 test)
 `hoseqa/calendar_qa.py`, `rows.py`, `pipeline.py`, `bands.py`, `adjustment.py`, `universe.py`, `io.py`.
@@ -62,7 +89,7 @@ Every one is caught by the invariance tests, the targeted tests, or the snapshot
 ```
 HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/
 ```
-Result: **242 passed, 4 skipped**. That is 147 PR 1 tests plus 95 new ones; the 4 skipped tests are the archival tests that need excluded artefacts. Environment: Python 3.13.18, numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, pytest 9.2.0 (scratch venv).
+Result at e2ecca1: **242 passed, 4 skipped** (147 PR 1 + 95 new). After the review corrections: **262 passed, 4 skipped** (147 + 115). In both runs the 4 skipped tests are the archival tests that need excluded artefacts. Environment: Python 3.13.18, numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, pytest 9.2.0 (scratch venv).
 
 ## PR 1 — fail-closed input protection and data manifest (2026-10-31)
 

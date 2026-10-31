@@ -73,9 +73,16 @@ A snapshot is `insufficient_history` if the fit window has fewer than `min_sessi
 Sessions are the distinct observed dates, as in the legacy code. W = `active_window_sessions`.
 
 - **recent(i):** the symbols whose previous observation falls at a session j with i − W ≤ j < i.
-- **Delisting metadata** (optional; columns `symbol`, `effective_date`, `public_date`): a symbol leaves the expected set from the first session dated on or after **max(effective_date, public_date)**. Undated metadata is refused.
-- **n_expected_asof** = recent symbols not delisted, plus the symbols present at i that are not recent (new or returning).
-- **n_missing_asof** = recent symbols that are not delisted and not present at i.
+- **Delisting metadata** (optional; columns `symbol`, `effective_date`, `public_date`; several records per symbol are allowed). A record becomes known at the first session dated on or after **max(effective_date, public_date)**. From that session on, it ends the coverage of every **earlier** observation of the symbol. Undated metadata is refused.
+- **Coverage episodes and re-entry.** Each observation's coverage ends at the first delisting known **strictly after** it.
+  - An observation made on or after a known delisting is therefore a **re-entry**. It is counted as present on its own session, and it starts a new coverage episode under the same W-session rule. A later delisting record ends that episode.
+  - `n_reentry_after_delisting` counts re-entries per session.
+  - A re-entry observed later never changes earlier sessions (tested at every session of minimal examples, and around both boundaries in the panel).
+  - **Re-entry resumes source-coverage expectation only. It does not imply exchange membership or eligibility**, which is not inferred here.
+- **n_expected_asof** = recent symbols in a live coverage episode, plus the symbols present at i that are not recent (new, returning or re-entered).
+- **n_missing_asof** = recent symbols in a live coverage episode that are not present at i.
+
+(Fixed after GPT-6 review of e2ecca1. The first version applied a symbol's earliest known delisting to **all** its observations, so later re-observations never re-entered coverage.)
 
 **Explicit assumption (configurable):** a symbol absent for more than W sessions is no longer expected. A suspension longer than W sessions therefore stops counting as "missing". Without delisting metadata, a delisted symbol counts as missing for W sessions.
 
@@ -91,10 +98,19 @@ Sessions are the distinct observed dates, as in the legacy code. W = `active_win
 
 Each gap is split into:
 - `gap_source_missing`: sessions flagged as source-missing;
-- `gap_unassessed`: sessions whose flag is `<NA>`;
-- `eff_gap = gap_sessions − gap_source_missing`.
+- `gap_unassessed`: sessions whose flag is `<NA>`, because they were not assessed (calibration burn-in).
 
-Unassessed sessions are counted separately; they are not silently treated as normal.
+The outputs fail closed. There is deliberately **no plain `eff_gap` column**:
+
+| Column | Meaning |
+|---|---|
+| `gap_status` | `no_gap`, `resolved` (every skipped session assessed) or `unresolved` (at least one skipped session not assessed) |
+| `eff_gap_asof` | Nullable Int64. Equals `gap_sessions − gap_source_missing` when resolved; **`<NA>` when unresolved**. |
+| `eff_gap_min`, `eff_gap_max` | Bounds: unassessed sessions counted as source-missing (min) or as effective (max) |
+| `eff_gap_positive_asof` | Nullable boolean: True if `eff_gap_min > 0`, False if `eff_gap_max == 0`, otherwise `<NA>` |
+| `on_source_missing_day` | Nullable boolean: `<NA>` when the observation's own session was not assessed |
+
+Consumers that need a confirmed effective gap must call `require_resolved_gaps()`, which raises `UnresolvedGapError`, or handle `<NA>` explicitly. Coercing the nullable columns to plain int or bool raises, which is tested. An unassessed session is never silently counted as a confirmed effective absence, nor as a source-missing one. (Fixed after GPT-6 review: the first version had `eff_gap = gap_sessions − gap_source_missing`, which counted unassessed sessions as effective.)
 
 ## 4. PIT batch-OHLC test (`pit_batch_days`)
 
@@ -121,12 +137,22 @@ Tests are numbered 1, 2, … in time order:
 - calendar: one test per assessed session;
 - batch: one test per assessed session × check, in a fixed check order.
 
-Every decision row records `policy`, `test_index`, `threshold` and `within_declared_family`.
+Every decision row records `policy`, `test_index`, `threshold`, `within_declared_family` and `flag_scope`. `flag_scope` takes one of these values:
+- `not_assessed`;
+- `not_flagged`;
+- `flagged_within_declared_family`;
+- `flagged_outside_declared_family`;
+- `flagged_no_family_claim`.
+
+**All error-rate statements are nominal.** They hold only if each p-value is valid, that is super-uniform under its null hypothesis. That is **not established** for these QA tests:
+- the nulls use estimated quantities (snapshot rates under MLE or Jeffreys, and trailing medians);
+- they rely on parametric models (Poisson for missing counts, binomial for error counts);
+- they ignore cross-sectional and serial dependence, and possible misspecification.
 
 | Policy | Threshold | Error-rate claim (recorded in `describe()`) |
 |---|---|---|
-| `PerTestAlpha(alpha)` | α | Per-test false-positive rate only. **No family-wise error (FWER) control.** |
-| `FixedFamilyBonferroni(alpha, family_size)` | α / family_size, with family_size fixed in advance | Bonferroni: FWER ≤ α over **at most** family_size tests. The claim is void beyond the declared family, and such tests are labelled `within_declared_family = 0`. |
+| `PerTestAlpha(alpha)` | α | Nominal per-test level only, conditional on valid p-values. **No family-wise error (FWER) control.** |
+| `FixedFamilyBonferroni(alpha, family_size)` | α / family_size, with family_size fixed in advance | **Nominal/conditional** Bonferroni: FWER ≤ α over at most family_size pre-specified tests, **only if** every p-value is valid. Tests beyond the family are still evaluated and may be flagged, but they fall outside the declared inferential family (`flagged_outside_declared_family`) and must not be presented as confirmed findings. |
 | `SeenSoFarBonferroni(alpha)` | α / k for the k-th test | **No FWER control.** The thresholds sum to about α·ln(n), which exceeds α. It is offered only to compare with the legacy `pit_artefact_days` convention. |
 
 Calendar and batch tests are separate families. The four batch checks on one session are correlated (for example, a high/low swap often also puts close outside [low, high]), so Bonferroni across them is conservative.
@@ -144,19 +170,22 @@ Calendar and batch tests are separate families. The four batch checks on one ses
 | B1 | Rate estimator `mle` or `jeffreys` | [jeffreys] | |
 | B2 | Exclude previously flagged batch days from the p0 fit window? | no | Errors on batch days inflate p0 and reduce power |
 | M1 | Source of dated delisting metadata | none yet | Synthetic only |
-| U1 | How later stages treat not-assessed sessions | `<NA>` exposed | To be decided in PR 3–5 |
+| U1 | How later stages treat not-assessed sessions and unresolved gaps | `<NA>` and `gap_status = unresolved` exposed; `require_resolved_gaps()` fails closed | To be decided in PR 3–5 |
+| R1 | Re-entry rule after a known delisting (resumes coverage only; no membership inference) | as described in §3 | Membership is decided in PR 6 |
+| V1 | Validity of the p-values (Poisson/binomial nulls with estimated parameters, dependence) | not established | Any FWER statement is nominal/conditional |
 
 ## 7. Tests
 
 `tests/test_pit_calendar_calibration.py` uses synthetic data from `tests/synthetic_market.py`.
 
-**Cutoffs.** 14 cutoffs cover:
+**Cutoffs.** 17 cutoffs cover:
 - calibration burn-in (first sessions; first calendar year);
 - year end and year start;
 - MASS and PARTIAL source-missing days;
 - suspensions: Q03 is shorter than W; Q07 and Q12 are longer than W, and Q12 spans a cutoff placed after its first W sessions;
 - batch-error episodes;
 - a delisting that is effective, and one effective but not yet public;
+- a delisting followed by a later re-entry and a new absence (Q24: three cutoffs, one at each boundary);
 - a late cutoff.
 
 **What is checked:**
