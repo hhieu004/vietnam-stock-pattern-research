@@ -32,7 +32,7 @@ Full description: `docs/PRICE_LIMIT_REGIMES.md`.
   - conflict and coverage reports.
 - `hosemeta/price_limits.py`: loader for the committed tables.
 - `hoseqa/retro_band_diagnostics.py`: the legacy band discovery and change point, unchanged, labelled `retrospective_descriptive`; the lookups refuse its output.
-- `tests/test_pit_price_limits.py`: 56 synthetic tests. They cover:
+- `tests/test_pit_price_limits.py`: 56 synthetic tests at 98895c9 (71 after the review corrections). They cover:
   - boundary sessions around 2008-08-18 and 2013-01-15;
   - publication dates before and after effective dates;
   - missing public dates;
@@ -76,6 +76,38 @@ Each one fails between 5 and 12 tests.
 HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/
 ```
 Result: **324 passed, 4 skipped** (268 earlier tests plus 56 new; the 4 skipped are the archival tests that need excluded artefacts).
+
+### PR 3 review corrections (GPT-6 review of 98895c9)
+
+1. **Blocker: later verification was mixed into the as-of state.** `confirmed_through`, which may rest on documents published years later, gated `state=OK`.
+   - The column is removed from the rule tables. Verification now lives in `metadata/regime_confirmations.csv`, where every record carries its own `source_published` date.
+   - The actionable state uses only what was available at `asof`. That covers rules visible at `asof`, rule ends knowable at `asof` (a successor visible), and, under the required `continuation_policy`, only confirmations published by `asof`.
+   - The two policies are `presume_until_superseded` and `require_confirmation_published_by_asof`. Neither is a default; **P1 is open**.
+   - The archival view is separated into diagnostic columns: `retro_state`, `retro_limit_pct`, `retro_regime_id`, `retro_confirmed_through` and `retro_differs`.
+   - New tests check that adding, extending or removing a 2021 verification of a 2013 rule, or removing every reference confirmation published from 2016 on, leaves earlier actionable results unchanged under both policies, while the retrospective view changes.
+2. **Blocker: `band_check` silently assumed `session_type="regular"`.**
+   - A missing `session_type` column now raises.
+   - Missing, `unknown` or unrecognised values give `UNKNOWN_SESSION_TYPE`.
+   - Unverified first-day and resumption sessions give `UNKNOWN_NO_RULE`.
+   - None of these can yield `beyond_band_asof` True or False. New tests cover missing, unknown, special and mixed session types.
+3. **Evidence.**
+   - The 2013 *decisions* (HOSE 01/2013/QĐ-SGDHCM; HNX 18/QĐ-SGDHN, cited by BMSC as 18/2013/QĐ-SGDHN) are now distinguished from the exchange *notices* (39/2013/SGDHCM-TV; 18/TB-SGDHN).
+   - HNX notice 654/TB-SGDHN (UPCoM ±15%) is added.
+   - The official SSC notices (2015-06-23 and 2015-06-25) and HNX Decision 383/QĐ-SGDHN cited by GPT-6 are recorded as **not inspected**: `ssc.gov.vn` and `bmsc.com.vn` are blocked in this session, and web search did not surface them. **No row was upgraded to PRIMARY_VERIFIED.**
+   - HOSE Decision 342/QĐ-SGDHCM (2016-08-22; ±7%) is added as a dated confirmation.
+4. **Wording.** The coverage report counts **weekdays, not verified trading sessions**, and states so.
+
+Rule ends are now honoured only when knowable at `asof`. As a result, under `presume_until_superseded` a change published after its effective date keeps the old value as of those dates, with `retro_differs = True`.
+
+**Mutation check (manual).** Each of these faults fails between 4 and 13 tests:
+- confirmations ignoring their publication date;
+- the old confirmed-through gate;
+- rule ends always honoured;
+- a default `regular` session;
+- unknown sessions treated as regular;
+- public dates ignored.
+
+**Rerun:** **339 passed, 4 skipped** (268 + 71).
 
 ## PR 2 — point-in-time calibration, calendar and batch-error detection (2026-10-31)
 

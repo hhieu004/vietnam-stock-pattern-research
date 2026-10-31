@@ -1,8 +1,9 @@
 """PR 3: dated regulatory price-limit regimes, PIT lookups and safe band checks.
 
 OHLCV inputs are SYNTHETIC (tests/synthetic_market.py). Regime tables are either the committed reference tables
-(metadata/*.csv, evidence-labelled) or small SYNTHETIC tables built here to exercise edge cases (names start with
-'SYN-'); synthetic tables are never written to metadata/."""
+(metadata/*.csv, evidence-labelled) or small SYNTHETIC tables built here to exercise edge cases (ids start with
+'SYN-'); synthetic tables are never written to metadata/. The evidence level and continuation policies used below are
+test settings, not approved research choices (E1 and P1 are open)."""
 import ast
 import hashlib
 import sys
@@ -20,15 +21,27 @@ from hosemeta import price_limits as M  # noqa: E402
 import synthetic_market as SM  # noqa: E402
 
 EV = "SECONDARY_CONTEMPORANEOUS"
+PA, PB = PL.CONTINUATION_POLICIES                     # presume_until_superseded, require_confirmation_published_by_asof
 L = M.load_limit_regimes()
 T = M.load_tick_regimes()
 D = lambda *x: pd.to_datetime(list(x))  # noqa: E731
+ASOF_COLS = ["date", "asof", "venue", "session_type", "state", "limit_pct", "limit_pct_candidate", "regime_id",
+             "evidence_status"]
 
 
-def syn_limits(rows):
-    """SYNTHETIC limit table from partial dicts (defaults fill the schema)."""
+def LK(table, venue, dates, policy=PA, **kw):
+    return PL.lookup_limits(table, venue, dates, min_evidence=kw.pop("min_evidence", EV), continuation_policy=policy, **kw)
+
+
+def raw_tables():
+    rd = lambda p: pd.read_csv(p, dtype=str, keep_default_na=False)  # noqa: E731
+    return rd(M.LIMITS_CSV), rd(M.CONFIRMATIONS_CSV)
+
+
+def syn_limits(rows, confs=()):
+    """SYNTHETIC limit table (+ confirmations) from partial dicts."""
     base = {"instrument_category": "equity", "session_type": "regular", "effective_end": "", "public_date": "",
-            "public_date_basis": "", "confirmed_through": "", "document_ref": "SYNTHETIC", "source_urls": "synthetic://test",
+            "public_date_basis": "", "document_ref": "SYNTHETIC", "source_urls": "synthetic://test",
             "evidence_status": "SECONDARY_CONTEMPORANEOUS", "reviewer_notes": "SYNTHETIC test fixture"}
     out = []
     for i, r in enumerate(rows):
@@ -36,15 +49,19 @@ def syn_limits(rows):
         if x["public_date"] and not x["public_date_basis"]:
             x["public_date_basis"] = "synthetic"
         out.append(x)
-    return PL.validate_limit_regimes(pd.DataFrame(out)[PL.LIMIT_COLUMNS])
+    cbase = {"target_kind": "limits", "source_published_basis": "synthetic", "source_ref": "SYNTHETIC",
+             "source_urls": "synthetic://test", "evidence_status": "SECONDARY_CONTEMPORANEOUS", "notes": ""}
+    cf = [{**cbase, "confirmation_id": f"SYN-C{i}", **c} for i, c in enumerate(confs)]
+    return PL.validate_limit_regimes(pd.DataFrame(out)[PL.LIMIT_COLUMNS],
+                                     pd.DataFrame(cf, columns=PL.CONFIRMATION_COLUMNS))
 
 
 def syn_ticks(tick_vnd=100.0, start="2009-01-02"):
     df = pd.DataFrame([{"tick_id": f"SYN-T-{v}", "venue": v, "instrument_category": "equity", "price_from_vnd": "0",
                         "price_to_vnd": "", "tick_vnd": str(tick_vnd), "effective_start": start, "effective_end": "",
-                        "public_date": start, "public_date_basis": "synthetic", "confirmed_through": "2015-12-31",
-                        "document_ref": "SYNTHETIC", "source_urls": "synthetic://test",
-                        "evidence_status": "SECONDARY_CONTEMPORANEOUS", "reviewer_notes": "SYNTHETIC"} for v in PL.VENUES])
+                        "public_date": start, "public_date_basis": "synthetic", "document_ref": "SYNTHETIC",
+                        "source_urls": "synthetic://test", "evidence_status": "SECONDARY_CONTEMPORANEOUS",
+                        "reviewer_notes": "SYNTHETIC"} for v in PL.VENUES])
     return PL.validate_tick_regimes(df[PL.TICK_COLUMNS])
 
 
@@ -56,172 +73,243 @@ def test_reference_tables_validate_and_are_sourced():
         assert d[idc].is_unique and (d.source_urls.str.len() > 0).all()
         assert not (d.public_date.notna() & d.evidence_status.isin(["SECONDARY_RETROSPECTIVE", "UNVERIFIED"])).any()
         assert (d.effective_start.notna() | (d.evidence_status == "UNVERIFIED")).all()
-    assert PL.find_conflicts(L, min_evidence="UNVERIFIED").kind.eq("UNDATED").all()       # no dated overlaps
+        assert (d.evidence_status != "PRIMARY_VERIFIED").all()       # no official record was inspected in PR 3
+    assert "confirmed_through" not in L.df.columns and len(L.confirmations) == 11 and len(T.confirmations) == 3
+    assert PL.find_conflicts(L, min_evidence="UNVERIFIED").kind.eq("UNDATED").all()
     assert PL.find_conflicts(T, min_evidence="UNVERIFIED").kind.eq("UNDATED").all()
 
 
-def test_reference_coverage_secondary_contemporaneous():
-    cov = PL.coverage_report(L, "2009-10-28", "2023-12-29", min_evidence=EV)
-    got = [(r.venue, str(r["from"]), str(r["to"]), r.state, r.limit_pct_candidate) for _, r in cov.iterrows()]
-    assert got == [
-        ("HOSE", "2009-10-28", "2013-01-14", "OK", 5.0), ("HOSE", "2013-01-15", "2021-07-05", "OK", 7.0),
-        ("HOSE", "2021-07-06", "2023-12-29", "UNVERIFIED_CONTINUATION", 7.0),
-        ("HNX", "2009-10-28", "2013-01-14", "OK", 7.0), ("HNX", "2013-01-15", "2013-01-15", "OK", 10.0),
-        ("HNX", "2013-01-16", "2023-12-29", "UNVERIFIED_CONTINUATION", 10.0),
-        ("UPCOM", "2009-10-28", "2015-06-30", "UNKNOWN_EVIDENCE_BELOW_MIN", 10.0),
-        ("UPCOM", "2015-07-01", "2017-06-20", "OK", 15.0),
-        ("UPCOM", "2017-06-21", "2023-12-29", "UNVERIFIED_CONTINUATION", 15.0)]
+def _cov(policy):
+    cov = PL.coverage_report(L, "2009-10-28", "2023-12-29", min_evidence=EV, continuation_policy=policy)
+    return [(r.venue, str(r["from"]), str(r["to"]), r.n_weekdays, r.state, r.limit_pct_candidate, r.retro_state)
+            for _, r in cov.iterrows()]
+
+
+def test_reference_coverage_presume_until_superseded():
+    assert _cov(PA) == [
+        ("HOSE", "2009-10-28", "2013-01-14", 839, "OK", 5.0, "RETRO_CONFIRMED"),
+        ("HOSE", "2013-01-15", "2021-07-05", 2210, "OK", 7.0, "RETRO_CONFIRMED"),
+        ("HOSE", "2021-07-06", "2023-12-29", 649, "OK", 7.0, "RETRO_UNCONFIRMED"),
+        ("HNX", "2009-10-28", "2013-01-14", 839, "OK", 7.0, "RETRO_CONFIRMED"),
+        ("HNX", "2013-01-15", "2013-01-15", 1, "OK", 10.0, "RETRO_CONFIRMED"),
+        ("HNX", "2013-01-16", "2023-12-29", 2858, "OK", 10.0, "RETRO_UNCONFIRMED"),
+        ("UPCOM", "2009-10-28", "2015-06-30", 1480, "UNKNOWN_EVIDENCE_BELOW_MIN", 10.0, "RETRO_UNKNOWN_EVIDENCE_BELOW_MIN"),
+        ("UPCOM", "2015-07-01", "2017-06-20", 515, "OK", 15.0, "RETRO_CONFIRMED"),
+        ("UPCOM", "2017-06-21", "2023-12-29", 1703, "OK", 15.0, "RETRO_UNCONFIRMED")]
+
+
+def test_reference_coverage_require_confirmation():
+    got = _cov(PB)
+    ok = [(v, f, t) for v, f, t, n, s, c, r in got if s == "OK"]
+    assert ok == [("HOSE", "2013-01-11", "2013-01-14"), ("HOSE", "2013-01-15", "2013-01-15"),
+                  ("HOSE", "2016-08-22", "2016-09-12"), ("HOSE", "2021-06-30", "2021-07-05"),
+                  ("HNX", "2013-01-11", "2013-01-14"), ("HNX", "2013-01-15", "2013-01-15"),
+                  ("UPCOM", "2015-07-01", "2015-07-01"), ("UPCOM", "2017-06-20", "2017-06-20")]
+    assert {s for _, _, _, _, s, _, _ in got} == {"OK", "UNCONFIRMED_AS_OF", "UNKNOWN_EVIDENCE_BELOW_MIN"}
 
 
 def test_primary_only_yields_unknown_everywhere():
-    cov = PL.coverage_report(L, "2009-10-28", "2023-12-29", min_evidence="PRIMARY_VERIFIED")
-    assert (cov.state == PL.UNKNOWN_EVIDENCE).all() and cov.limit_pct.isna().all()
+    for pol in (PA, PB):
+        cov = PL.coverage_report(L, "2009-10-28", "2023-12-29", min_evidence="PRIMARY_VERIFIED", continuation_policy=pol)
+        assert (cov.state == PL.UNKNOWN_EVIDENCE).all() and cov.limit_pct.isna().all()
 
 
-def test_min_evidence_is_required():
+def test_min_evidence_and_continuation_policy_are_required():
     with pytest.raises(TypeError):
-        PL.lookup_limits(L, "HOSE", D("2012-01-03"))                      # no default
+        PL.lookup_limits(L, "HOSE", D("2012-01-03"), continuation_policy=PA)          # no default min_evidence
+    with pytest.raises(TypeError):
+        PL.lookup_limits(L, "HOSE", D("2012-01-03"), min_evidence=EV)                 # no default policy (P1 open)
     with pytest.raises(ValueError):
-        PL.lookup_limits(L, "HOSE", D("2012-01-03"), min_evidence="SECONDARY")
+        PL.lookup_limits(L, "HOSE", D("2012-01-03"), min_evidence="SECONDARY", continuation_policy=PA)
+    with pytest.raises(ValueError):
+        PL.lookup_limits(L, "HOSE", D("2012-01-03"), min_evidence=EV, continuation_policy="retrospective")
 
 
 # ---------------------------------------------------------------- boundary sessions (2008-08-18, 2013-01-15)
 
 @pytest.mark.parametrize("venue,before,on", [("HOSE", 5.0, 7.0), ("HNX", 7.0, 10.0)])
 def test_january_2013_boundary(venue, before, on):
-    r = PL.lookup_limits(L, venue, D("2013-01-11", "2013-01-14", "2013-01-15"), min_evidence=EV)
-    assert list(r.state) == ["OK"] * 3 and list(r.limit_pct) == [before, before, on]
-    assert r.regime_id.iloc[-1] == f"{venue}-EQ-REG-2013-01-15"
-
-
-def test_day_after_2013_boundary():
-    r = PL.lookup_limits(L, ["HOSE", "HNX"], D("2013-01-16", "2013-01-16"), min_evidence=EV)
-    assert list(r.state) == ["OK", "UNVERIFIED_CONTINUATION"] and r.limit_pct.iloc[0] == 7.0
-    assert np.isnan(r.limit_pct.iloc[1]) and r.limit_pct_candidate.iloc[1] == 10.0
+    r = LK(L, venue, D("2013-01-11", "2013-01-14", "2013-01-15", "2013-01-16"))
+    assert list(r.state) == ["OK"] * 4 and list(r.limit_pct) == [before, before, on, on]
+    assert r.regime_id.iloc[2] == f"{venue}-EQ-REG-2013-01-15"
 
 
 def test_august_2008_boundary_and_unsupported_earlier_period():
-    r = PL.lookup_limits(L, "HOSE", D("2008-08-15", "2008-08-18", "2008-08-19"), min_evidence=EV)
+    r = LK(L, "HOSE", D("2008-08-15", "2008-08-18", "2008-08-19"))
     assert list(r.state) == ["UNKNOWN_NO_RULE", "OK", "OK"] and np.isnan(r.limit_pct.iloc[0])
 
 
 # ---------------------------------------------------------------- publication dates
 
 def test_publication_preceding_effective_date():
-    """Announced 2013-01-10 for 2013-01-15: usable for the 2013-01-15 session when evaluated from 2013-01-10 on."""
-    r = PL.lookup_limits(L, "HOSE", D("2013-01-15", "2013-01-15", "2013-01-15"), min_evidence=EV,
-                         asof=D("2013-01-09", "2013-01-10", "2013-01-14"))
-    assert list(r.state) == ["UNKNOWN_NO_RULE", "OK", "OK"]          # not yet published at asof: invisible
+    """Announced 2013-01-10 for 2013-01-15: usable for the 2013-01-15 session when evaluated from 2013-01-10 on.
+    Evaluated on 2013-01-09, the new rule is invisible and the end of the old rule is not yet knowable."""
+    r = LK(L, "HOSE", D("2013-01-15", "2013-01-15", "2013-01-15"), asof=D("2013-01-09", "2013-01-10", "2013-01-14"))
+    assert list(r.state) == ["OK", "OK", "OK"] and list(r.limit_pct) == [5.0, 7.0, 7.0]
+    assert r.retro_limit_pct.iloc[0] == 7.0 and bool(r.retro_differs.iloc[0])     # archival view differs, diagnostic
+
+
+def _pub_after():
+    return syn_limits([{"venue": "HOSE", "limit_pct": "5", "effective_start": "2011-01-03", "effective_end": "2011-06-30",
+                        "public_date": "2011-01-03"},
+                       {"venue": "HOSE", "limit_pct": "6", "effective_start": "2011-07-01", "public_date": "2011-07-08"}])
 
 
 def test_publication_following_effective_date():
-    t = syn_limits([{"venue": "HOSE", "limit_pct": "5", "effective_start": "2011-01-03", "effective_end": "2011-06-30",
-                     "public_date": "2011-01-03", "confirmed_through": "2011-06-30"},
-                    {"venue": "HOSE", "limit_pct": "6", "effective_start": "2011-07-01", "public_date": "2011-07-08",
-                     "confirmed_through": "2011-12-30"}])
-    r = PL.lookup_limits(t, "HOSE", D("2011-06-30", "2011-07-01", "2011-07-07", "2011-07-08"), min_evidence=EV)
-    assert list(r.state) == ["OK", "UNKNOWN_NO_RULE", "UNKNOWN_NO_RULE", "OK"]
-    assert r.limit_pct.iloc[0] == 5 and r.limit_pct.iloc[3] == 6
-    r2 = PL.lookup_limits(t, "HOSE", D("2011-07-04"), min_evidence=EV, allow_public_at_effective=True)
-    assert r2.state.iloc[0] == "UNKNOWN_NO_RULE"                     # the flag never overrides a known public date
+    t = _pub_after()
+    r = LK(t, "HOSE", D("2011-06-30", "2011-07-01", "2011-07-07", "2011-07-08"))
+    assert list(r.state) == ["OK", "OK", "OK", "OK"] and list(r.limit_pct) == [5, 5, 5, 6]   # as known at asof
+    assert list(r.retro_limit_pct) == [5, 6, 6, 6] and list(r.retro_differs) == [False, True, True, False]
+    r2 = LK(t, "HOSE", D("2011-07-04"), allow_public_at_effective=True)
+    assert r2.limit_pct.iloc[0] == 5                                    # the flag never overrides a known public date
 
 
 def test_missing_public_date_is_unknown_unless_assumption_is_explicit():
-    t = syn_limits([{"venue": "HNX", "limit_pct": "7", "effective_start": "2010-01-04", "confirmed_through": "2010-12-31"}])
-    assert PL.lookup_limits(t, "HNX", D("2010-05-03"), min_evidence=EV).state.iloc[0] == "UNKNOWN_PUBLIC_DATE"
-    r = PL.lookup_limits(t, "HNX", D("2010-05-03"), min_evidence=EV, allow_public_at_effective=True)
+    t = syn_limits([{"venue": "HNX", "limit_pct": "7", "effective_start": "2010-01-04"}])
+    assert LK(t, "HNX", D("2010-05-03")).state.iloc[0] == "UNKNOWN_PUBLIC_DATE"
+    r = LK(t, "HNX", D("2010-05-03"), allow_public_at_effective=True)
     assert r.state.iloc[0] == "OK" and r.limit_pct.iloc[0] == 7
 
 
-def test_future_published_evidence_cannot_backdate():
+def test_future_published_rule_cannot_backdate():
     """A document published in 2015 describing a 2012 rule cannot decide 2012 sessions evaluated in 2012."""
     retro = {"venue": "HOSE", "limit_pct": "6", "effective_start": "2012-01-03", "effective_end": "2012-12-31",
-             "public_date": "2015-01-05", "confirmed_through": "2012-12-31"}
-    with pytest.raises(PL.RegimeError, match="backdating"):            # retrospective source cannot set a public date
+             "public_date": "2015-01-05"}
+    with pytest.raises(PL.RegimeError, match="backdating"):
         syn_limits([{**retro, "evidence_status": "SECONDARY_RETROSPECTIVE"}])
     base = {"venue": "HOSE", "limit_pct": "5", "effective_start": "2009-01-05", "effective_end": "2013-01-14",
-            "public_date": "2009-01-05", "confirmed_through": "2013-01-14"}
+            "public_date": "2009-01-05"}
     dates = pd.bdate_range("2012-01-03", "2012-12-31")
-    a = PL.lookup_limits(syn_limits([base]), "HOSE", dates, min_evidence=EV)
-    b = PL.lookup_limits(syn_limits([base, retro]), "HOSE", dates, min_evidence=EV)
-    assert_frame_equal(a.drop(columns=["regime_id", "public_date"]), b.drop(columns=["regime_id", "public_date"]))
-    late = PL.lookup_limits(syn_limits([base, retro]), "HOSE", dates[:1], min_evidence=EV, asof="2015-06-01")
+    for pol in (PA, PB):
+        a = LK(syn_limits([base]), "HOSE", dates, policy=pol)[ASOF_COLS]
+        b = LK(syn_limits([base, retro]), "HOSE", dates, policy=pol)[ASOF_COLS]
+        assert_frame_equal(a, b)
+    late = LK(syn_limits([base, retro]), "HOSE", dates[:1], asof="2015-06-01")
     assert late.state.iloc[0] == "CONFLICT" and np.isnan(late.limit_pct.iloc[0])
+
+
+# ---------------------------------------------------------------- review blocker 1: verification vs as-of action
+
+def _verif_table(confs):
+    return syn_limits([{"venue": "HOSE", "limit_pct": "7", "effective_start": "2013-01-15", "public_date": "2013-01-10"}],
+                      confs)
+
+
+@pytest.mark.parametrize("policy", [PA, PB])
+def test_later_verification_cannot_change_earlier_actionable_result(policy):
+    """Only a 2021 verification of a 2013 rule is introduced, then extended: as-of actions before 2021 never change;
+    only the retrospective archival fields do."""
+    start = {"target_id": "SYN-0", "confirmed_through": "2013-01-15", "source_published": "2013-01-11"}
+    v2021 = {"target_id": "SYN-0", "confirmed_through": "2021-07-05", "source_published": "2021-06-30"}
+    v2021b = {**v2021, "confirmed_through": "2023-12-29", "source_published": "2023-12-29"}
+    dates = pd.bdate_range("2013-01-14", "2021-06-29")
+    base = LK(_verif_table([start]), "HOSE", dates, policy=policy)
+    for confs in ([start, v2021], [start, v2021, v2021b], [v2021]):
+        pert = LK(_verif_table(confs), "HOSE", dates, policy=policy)
+        if confs[0] is start:
+            assert_frame_equal(pert[ASOF_COLS], base[ASOF_COLS])
+        assert (pert.retro_state[pert.date > "2013-01-15"] == "RETRO_CONFIRMED").all()       # archival view only
+    assert (base.retro_state[base.date > "2013-01-15"] == "RETRO_UNCONFIRMED").all()
+
+
+def test_reference_table_verification_perturbation():
+    """Removing every confirmation published on or after 2016-01-01 (the 2016 and 2021 HOSE confirmations, the 2017
+    UPCoM one) cannot change any actionable as-of result before 2016-01-01, under either policy."""
+    raw, conf = raw_tables()
+    keep = pd.to_datetime(conf.source_published) < "2016-01-01"
+    cut = PL.validate_limit_regimes(raw, conf[keep])
+    dates = pd.bdate_range("2009-10-28", "2015-12-31")
+    for v in PL.VENUES:
+        for pol in (PA, PB):
+            assert_frame_equal(LK(L, v, dates, policy=pol)[ASOF_COLS], LK(cut, v, dates, policy=pol)[ASOF_COLS])
+    a, b = LK(L, "HOSE", dates), LK(cut, "HOSE", dates)
+    assert (a.retro_state != b.retro_state).any()                    # the archival view does change
+
+
+def test_policy_b_uses_only_confirmations_published_by_asof():
+    t = _verif_table([{"target_id": "SYN-0", "confirmed_through": "2016-09-12", "source_published": "2016-08-22"}])
+    r = LK(t, "HOSE", D("2014-06-02", "2014-06-02", "2016-08-22"), policy=PB, asof=D("2014-06-02", "2016-08-22", "2016-08-22"))
+    assert list(r.state) == ["UNCONFIRMED_AS_OF", "OK", "OK"]
+    assert pd.isna(r.asof_confirmed_through.iloc[0]) and r.asof_confirmed_through.iloc[1] == pd.Timestamp("2016-09-12")
+
+
+def test_confirmation_validation():
+    with pytest.raises(PL.RegimeError, match="effective window"):
+        _verif_table([{"target_id": "SYN-0", "confirmed_through": "2012-01-02", "source_published": "2012-01-02"}])
+    with pytest.raises(PL.RegimeError, match="unknown target_id"):
+        _verif_table([{"target_id": "SYN-9", "confirmed_through": "2014-01-02", "source_published": "2014-01-02"}])
+    with pytest.raises(PL.RegimeError, match="required"):
+        _verif_table([{"target_id": "SYN-0", "confirmed_through": "2014-01-02", "source_published": ""}])
 
 
 # ---------------------------------------------------------------- conflicts, venues, special sessions, gaps
 
 def test_conflicting_sources_are_conflict_not_resolved():
-    t = syn_limits([{"venue": "HNX", "limit_pct": "7", "effective_start": "2010-01-04", "public_date": "2010-01-04",
-                     "confirmed_through": "2010-12-31"},
-                    {"venue": "HNX", "limit_pct": "10", "effective_start": "2010-06-01", "public_date": "2010-05-20",
-                     "confirmed_through": "2010-12-31"}])
-    r = PL.lookup_limits(t, "HNX", D("2010-05-31", "2010-06-01"), min_evidence=EV)
+    t = syn_limits([{"venue": "HNX", "limit_pct": "7", "effective_start": "2010-01-04", "public_date": "2010-01-04"},
+                    {"venue": "HNX", "limit_pct": "10", "effective_start": "2010-06-01", "public_date": "2010-05-20"}])
+    r = LK(t, "HNX", D("2010-05-31", "2010-06-01"))
     assert list(r.state) == ["OK", "CONFLICT"] and np.isnan(r.limit_pct.iloc[1])
     assert set(PL.find_conflicts(t, min_evidence=EV).kind) == {"OVERLAP_CONFLICT"}
-    t2 = syn_limits([{"venue": "HNX", "limit_pct": "7", "effective_start": "2010-01-04", "public_date": "2010-01-04",
-                      "confirmed_through": "2010-12-31"},
-                     {"venue": "HNX", "limit_pct": "10", "effective_start": "2010-06-01", "evidence_status": "UNVERIFIED",
-                      "confirmed_through": "2010-12-31"}])
-    r2 = PL.lookup_limits(t2, "HNX", D("2010-06-01"), min_evidence=EV)
+    t2 = syn_limits([{"venue": "HNX", "limit_pct": "7", "effective_start": "2010-01-04", "public_date": "2010-01-04"},
+                     {"venue": "HNX", "limit_pct": "10", "effective_start": "2010-06-01", "evidence_status": "UNVERIFIED"}])
+    r2 = LK(t2, "HNX", D("2010-06-01"))
     assert r2.state.iloc[0] == "OK" and r2.limit_pct.iloc[0] == 7         # below-minimum evidence cannot conflict
 
 
 @pytest.mark.parametrize("venue", [None, "", "UNKNOWN", "hose", "HSX", "nonHOSE_unspecified", np.nan])
 def test_unknown_venue_is_never_defaulted(venue):
-    r = PL.lookup_limits(L, [venue], D("2012-06-01"), min_evidence=EV)
-    assert r.state.iloc[0] == "UNKNOWN_VENUE" and np.isnan(r.limit_pct.iloc[0]) and np.isnan(r.limit_pct_candidate.iloc[0]) \
-        or r.state.iloc[0] == "UNKNOWN_VENUE"
-    tk = PL.lookup_ticks(T, [venue], D("2017-01-03"), [20000], min_evidence=EV)
+    r = LK(L, [venue], D("2012-06-01"))
+    assert r.state.iloc[0] == "UNKNOWN_VENUE" and np.isnan(r.limit_pct.iloc[0])
+    tk = PL.lookup_ticks(T, [venue], D("2017-01-03"), [20000], min_evidence=EV, continuation_policy=PA)
     assert tk.state.iloc[0] == "UNKNOWN_VENUE"
 
 
 @pytest.mark.parametrize("stype", ["first_trading_day", "resumption_after_suspension"])
 def test_special_sessions_unknown_without_dated_evidence(stype):
-    r = PL.lookup_limits(L, ["HOSE", "HNX", "UPCOM"], D("2012-06-01", "2016-06-01", "2020-06-01"), min_evidence="UNVERIFIED",
-                         session_type=stype)
+    r = LK(L, ["HOSE", "HNX", "UPCOM"], D("2012-06-01", "2016-06-01", "2020-06-01"), min_evidence="UNVERIFIED",
+           session_type=stype)
     assert (r.state == "UNKNOWN_NO_RULE").all() and r.limit_pct.isna().all()
 
 
 def test_unknown_session_type():
-    r = PL.lookup_limits(L, "HOSE", D("2012-06-01"), min_evidence=EV, session_type="periodic_auction")
-    assert r.state.iloc[0] == "UNKNOWN_SESSION_TYPE"
+    assert LK(L, "HOSE", D("2012-06-01"), session_type="periodic_auction").state.iloc[0] == "UNKNOWN_SESSION_TYPE"
 
 
 def test_gap_between_regimes_is_unknown():
     t = syn_limits([{"venue": "HOSE", "limit_pct": "5", "effective_start": "2010-01-04", "effective_end": "2010-06-30",
-                     "public_date": "2010-01-04", "confirmed_through": "2010-06-30"},
-                    {"venue": "HOSE", "limit_pct": "7", "effective_start": "2010-08-02", "public_date": "2010-07-20",
-                     "confirmed_through": "2010-12-31"}])
-    r = PL.lookup_limits(t, "HOSE", D("2010-06-30", "2010-07-15", "2010-08-02"), min_evidence=EV)
+                     "public_date": "2010-01-04"},
+                    {"venue": "HOSE", "limit_pct": "7", "effective_start": "2010-08-02", "public_date": "2010-06-20"}])
+    r = LK(t, "HOSE", D("2010-06-30", "2010-07-15", "2010-08-02"))
     assert list(r.state) == ["OK", "UNKNOWN_NO_RULE", "OK"]
 
 
 # ---------------------------------------------------------------- cross-venue maximum vs venue-specific limit
 
 def test_plausible_max_separate_from_venue_limit():
-    pm = PL.plausible_max_limit(L, D("2012-06-01", "2016-06-01"), min_evidence=EV, venues=("HOSE", "HNX"))
-    assert list(pm.state) == ["OK", "INCOMPLETE"] and pm.plausible_max_pct.iloc[0] == 7.0
-    assert "HNX=UNVERIFIED_CONTINUATION" in pm.failing_venues.iloc[1] and np.isnan(pm.plausible_max_pct.iloc[1])
-    allv = PL.plausible_max_limit(L, D("2016-06-01"), min_evidence=EV)
-    assert allv.state.iloc[0] == "INCOMPLETE" and allv.plausible_max_pct_candidate.iloc[0] == 15.0
-    assert PL.lookup_limits(L, "HOSE", D("2012-06-01"), min_evidence=EV).limit_pct.iloc[0] == 5.0   # not the max
+    pm = PL.plausible_max_limit(L, D("2012-06-01", "2016-06-01"), min_evidence=EV, continuation_policy=PB,
+                                venues=("HOSE", "HNX"))
+    assert list(pm.state) == ["INCOMPLETE", "INCOMPLETE"] and pm.plausible_max_pct.isna().all()
+    pm2 = PL.plausible_max_limit(L, D("2012-06-01"), min_evidence=EV, continuation_policy=PA, venues=("HOSE", "HNX"))
+    assert pm2.state.iloc[0] == "OK" and pm2.plausible_max_pct.iloc[0] == 7.0
+    allv = PL.plausible_max_limit(L, D("2012-06-01"), min_evidence=EV, continuation_policy=PA)
+    assert allv.state.iloc[0] == "INCOMPLETE" and "UPCOM=UNKNOWN_EVIDENCE_BELOW_MIN" in allv.failing_venues.iloc[0]
+    assert LK(L, "HOSE", D("2012-06-01")).limit_pct.iloc[0] == 5.0      # a venue limit is not the cross-venue max
 
 
 # ---------------------------------------------------------------- ticks and band checks
 
 @pytest.mark.parametrize("price,tick", [(9_999, 10), (10_000, 50), (49_999, 50), (50_000, 100), (120_000, 100)])
 def test_hose_tick_brackets_from_2016(price, tick):
-    r = PL.lookup_ticks(T, "HOSE", D("2016-09-12"), [price], min_evidence=EV)
+    r = PL.lookup_ticks(T, "HOSE", D("2016-09-12"), [price], min_evidence=EV, continuation_policy=PB)
     assert r.state.iloc[0] == "OK" and r.tick_vnd.iloc[0] == tick
 
 
 def test_ticks_unknown_where_not_verified():
-    r = PL.lookup_ticks(T, ["HOSE", "HOSE", "HNX"], D("2015-01-05", "2016-09-11", "2015-01-05"), [20000, 20000, 20000],
-                        min_evidence="UNVERIFIED")
-    assert (r.state == "UNKNOWN_NO_RULE").all()                       # undated schedules never apply
-    pre = PL.lookup_ticks(T, "HOSE", D("2016-09-11"), [20000], min_evidence=EV, asof="2016-08-24")
-    assert pre.state.iloc[0] == "UNKNOWN_NO_RULE"
+    r = PL.lookup_ticks(T, ["HOSE", "HOSE", "HNX"], D("2015-01-05", "2016-09-11", "2015-01-05"), [20000] * 3,
+                        min_evidence="UNVERIFIED", continuation_policy=PA)
+    assert (r.state == "UNKNOWN_NO_RULE").all()
+    pre = PL.lookup_ticks(T, "HOSE", D("2016-09-12"), [20000], min_evidence=EV, continuation_policy=PA, asof="2016-08-24")
+    assert pre.state.iloc[0] == "UNKNOWN_NO_RULE"                    # schedule published 2016-08-25: invisible
 
 
 def test_price_band_formula():
@@ -235,12 +323,14 @@ def _venue(sym):
     return "HOSE" if k % 3 == 0 else "HNX" if k % 3 == 1 else None
 
 
-def _rows(panel):
-    """SYNTHETIC band-check input: venue assigned per symbol (some unknown), reference = previous close."""
+def _rows(panel, session="regular"):
+    """SYNTHETIC band-check input: venue per symbol (some unknown), reference = previous close, explicit session."""
     p = panel.copy()
     p["venue"] = p.symbol.map(_venue)
     p["ref_price"] = p.groupby("symbol").close.shift(1)
-    return p.dropna(subset=["ref_price"])[["symbol", "date", "venue", "ref_price", "close"]].reset_index(drop=True)
+    p["session_type"] = session
+    return p.dropna(subset=["ref_price"])[["symbol", "date", "venue", "session_type", "ref_price", "close"]] \
+        .reset_index(drop=True)
 
 
 @pytest.fixture(scope="module")
@@ -248,9 +338,13 @@ def panel():
     return SM.make_panel()
 
 
+def BC(rows, ticks, policy=PA):
+    return PL.band_check(rows, L, ticks, min_evidence=EV, continuation_policy=policy, price_unit_vnd=1000)
+
+
 def test_band_check_fails_closed_without_verified_ticks(panel):
     rows = _rows(panel)
-    bc = PL.band_check(rows, L, T, min_evidence=EV, price_unit_vnd=1)
+    bc = BC(rows, T)
     assert bc.beyond_band_asof.isna().all()                           # 2010-2014: tick schedule not established
     known = bc.limit_state == "OK"
     assert known.any() and bc.excess_over_band_frac[known].notna().all()
@@ -259,7 +353,7 @@ def test_band_check_fails_closed_without_verified_ticks(panel):
 
 def test_band_check_with_synthetic_ticks(panel):
     rows = _rows(panel)
-    bc = PL.band_check(rows, L, syn_ticks(), min_evidence=EV, price_unit_vnd=1000)
+    bc = BC(rows, syn_ticks())
     ok = (bc.limit_state == "OK") & (bc.tick_state == "OK")
     assert ok.any() and bc.beyond_band_asof[ok].notna().all() and bc.beyond_band_asof[~ok].isna().all()
     exp = np.abs(bc.move_frac) > bc.limit_pct / 100 + bc.tolerance_frac
@@ -268,35 +362,62 @@ def test_band_check_with_synthetic_ticks(panel):
     assert set(hose[hose.date < "2013-01-15"].limit_pct) == {5.0} and set(hose[hose.date >= "2013-01-15"].limit_pct) == {7.0}
 
 
+# ---------------------------------------------------------------- review blocker 2: no silent 'regular' session
+
+def test_band_check_requires_explicit_session_type(panel):
+    rows = _rows(panel).drop(columns="session_type")
+    with pytest.raises(ValueError, match="session_type"):
+        BC(rows, syn_ticks())
+
+
+@pytest.mark.parametrize("session", [None, np.nan, "", "unknown", "REGULAR", "auction", "first_trading_day",
+                                     "resumption_after_suspension"])
+def test_unknown_or_special_sessions_never_decide(panel, session):
+    """Missing, unknown, unrecognised and (unverified) special session types cannot yield True/False, even with
+    known ticks and venue."""
+    rows = _rows(panel[panel.symbol.isin(["Q00", "Q01", "Q03"])], session)
+    bc = BC(rows, syn_ticks())
+    assert bc.beyond_band_asof.isna().all() and bc.limit_pct.isna().all()
+    expect = {"first_trading_day": "UNKNOWN_NO_RULE", "resumption_after_suspension": "UNKNOWN_NO_RULE"}.get(
+        session, "UNKNOWN_SESSION_TYPE")
+    assert set(bc.limit_state) == {expect}
+
+
+def test_mixed_sessions_decided_only_for_explicit_regular(panel):
+    rows = _rows(panel[panel.symbol.isin(["Q00", "Q01", "Q03"])])
+    rows.loc[rows.index % 4 == 1, "session_type"] = None
+    rows.loc[rows.index % 4 == 2, "session_type"] = "first_trading_day"
+    bc = BC(rows, syn_ticks())
+    reg = (rows.session_type == "regular").to_numpy()
+    assert bc.beyond_band_asof[~reg].isna().all() and bc.beyond_band_asof[reg].notna().all()
+
+
 CUTOFFS = ["2010-03-31", "2012-12-31", "2013-01-14", "2013-01-15", "2013-01-16", "2014-06-30"]
 
 
 @pytest.mark.parametrize("c", CUTOFFS)
 def test_band_check_prefix_and_future_perturbation(panel, c):
     ticks = syn_ticks()
-    full = PL.band_check(_rows(panel), L, ticks, min_evidence=EV, price_unit_vnd=1000)
-    pre = PL.band_check(_rows(panel[panel.date <= c]), L, ticks, min_evidence=EV, price_unit_vnd=1000)
     up = lambda x: x[x.date <= pd.Timestamp(c)].reset_index(drop=True)  # noqa: E731
-    assert_frame_equal(up(full), pre)
-    pert = PL.band_check(_rows(SM.perturb_after(panel, c)), L, ticks, min_evidence=EV, price_unit_vnd=1000)
-    assert_frame_equal(up(pert), up(full))
+    for pol in (PA, PB):
+        full = BC(_rows(panel), ticks, pol)
+        assert_frame_equal(up(full), BC(_rows(panel[panel.date <= c]), ticks, pol))
+        assert_frame_equal(up(BC(_rows(SM.perturb_after(panel, c)), ticks, pol)), up(full))
 
 
 @pytest.mark.parametrize("c", CUTOFFS)
 def test_regime_table_future_perturbation(c):
-    """Rows published after the cutoff (any effective dates) cannot change lookups for dates <= cutoff (asof = date)."""
-    raw = pd.read_csv(M.LIMITS_CSV, dtype=str, keep_default_na=False)
+    """Rule rows published after the cutoff (any effective dates) cannot change as-of lookups for dates <= cutoff."""
+    raw, conf = raw_tables()
     pub = (pd.Timestamp(c) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     extra = pd.DataFrame([{**raw.iloc[0].to_dict(), "regime_id": f"SYN-FUTURE-{v}", "venue": v, "limit_pct": "3",
                            "effective_start": "2008-01-02", "effective_end": "", "public_date": pub,
-                           "confirmed_through": "2023-12-29", "reviewer_notes": "SYNTHETIC future-published row"}
-                          for v in PL.VENUES])
-    pert = PL.validate_limit_regimes(pd.concat([raw, extra], ignore_index=True))
+                           "reviewer_notes": "SYNTHETIC future-published row"} for v in PL.VENUES])
+    pert = PL.validate_limit_regimes(pd.concat([raw, extra], ignore_index=True), conf)
     dates = pd.bdate_range("2009-10-28", c)
     for v in PL.VENUES:
-        a = PL.lookup_limits(L, v, dates, min_evidence=EV)
-        b = PL.lookup_limits(pert, v, dates, min_evidence=EV)
-        assert_frame_equal(a, b)
+        for pol in (PA, PB):
+            assert_frame_equal(LK(L, v, dates, policy=pol)[ASOF_COLS], LK(pert, v, dates, policy=pol)[ASOF_COLS])
 
 
 # ---------------------------------------------------------------- no leakage from legacy band discovery
@@ -309,8 +430,7 @@ FORBIDDEN_CALLS = {"open", "read_csv", "read_pickle", "read_parquet", "read_sql"
 @pytest.mark.parametrize("path", NEW)
 def test_pit_module_static_no_legacy_or_io(path):
     src = (ROOT / path).read_text()
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse(src)):
         if isinstance(node, ast.Call):
             f = node.func
             name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
@@ -325,14 +445,12 @@ def test_pit_module_static_no_legacy_or_io(path):
 
 def _limit_frame():
     """SYNTHETIC QA-style frame with daily limit pile-ups: +/-5% until 2013-01-14, +/-7% from 2013-01-15, and a calm
-    first session of the new regime (no move reaches either limit on 2013-01-15). Illustration only, not evidence."""
+    first session of the new regime. Illustration only, not evidence."""
     rng = np.random.default_rng(3)
-    days = pd.bdate_range("2010-01-04", "2015-12-31")
     rows = []
-    for d in days:
+    for d in pd.bdate_range("2010-01-04", "2015-12-31"):
         edge = 5.0 if d < pd.Timestamp("2013-01-15") else 7.0
-        x = rng.normal(0, 3.0, 80)
-        x = np.clip(x, -edge, edge)
+        x = np.clip(rng.normal(0, 3.0, 80), -edge, edge)
         if d == pd.Timestamp("2013-01-15"):
             x = np.clip(x, -4.0, 4.0)
         rows.append(pd.DataFrame({"date": d, "ct_pct": np.round(x, 2)}))
@@ -347,14 +465,10 @@ def test_retrospective_diagnostic_is_labelled_and_cannot_feed_lookups():
     assert diag["status"] == "retrospective_descriptive" and (diag["bands"].status == "retrospective_descriptive").all()
     cmp_ = RD.compare_changepoint_to_regimes(diag["changepoint"], L, f.date, "HOSE")
     row = cmp_[cmp_.regime_id == "HOSE-EQ-REG-2013-01-15"].iloc[0]
-    # descriptive only: the sign and size of the gap are reported, not asserted (in this synthetic illustration a calm
-    # first session of the new band did NOT move the fitted break; the cause of the legacy 2013-01-16 date stays open)
+    # descriptive only: the gap is reported, not asserted (the synthetic calm first session did NOT shift the fit)
     assert row.status == "retrospective_descriptive" and isinstance(int(row.sessions_fit_minus_regulatory), int)
     with pytest.raises(TypeError):
-        PL.lookup_limits(diag["bands"], "HOSE", D("2013-01-15"), min_evidence=EV)
-    before = PL.lookup_limits(L, "HOSE", pd.bdate_range("2012-12-03", "2013-02-28"), min_evidence=EV)
-    after = PL.lookup_limits(L, "HOSE", pd.bdate_range("2012-12-03", "2013-02-28"), min_evidence=EV)
-    assert_frame_equal(before, after)
+        PL.lookup_limits(diag["bands"], "HOSE", D("2013-01-15"), min_evidence=EV, continuation_policy=PA)
 
 
 # ---------------------------------------------------------------- legacy preservation

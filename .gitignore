@@ -34,3 +34,4 @@ logs/
 !metadata/recovered_hose_spells.csv
 !metadata/price_limit_regimes.csv
 !metadata/tick_size_regimes.csv
+!metadata/regime_confirmations.csv
