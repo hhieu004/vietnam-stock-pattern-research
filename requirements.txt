@@ -1,7 +1,10 @@
-# Minimal research runtime libraries; versions should be pinned by Claude Code after environment validation.
+# Research runtime libraries. Versions are deliberately NOT pinned yet: the full research pipeline has not been
+# validated in a new environment (needs approved pre-2024 inputs), and the original Phase 0-3A.1 environment
+# versions are unknown. Versions used to run the PR 1 guard tests are recorded in CHANGELOG.md.
 numpy
 pandas
 scipy
 scikit-learn
 pyarrow
+numba          # used by hosefeat/kern.py, hoseevents/kernels.py, hoseevents/panel.py (was undeclared)
 pytest
