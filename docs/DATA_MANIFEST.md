@@ -58,9 +58,34 @@ SQLite checks run as SQL aggregates over the date column, so no price row is ret
 
 ## Readers
 
-- **`raw_copy_until(cutoff, dest, source)`** validates the cutoff first and refuses a destination inside the data directory. It re-checks the SHA-256, then copies `date <= cutoff` rows into a hidden temporary file next to `dest`. The copy is verified, the source is re-checked again, and the file is moved into place atomically. On any failure the temporary file is deleted and a pre-existing `dest` is left untouched; no partial copy is ever left behind. An empty selection is refused.
+- **`raw_copy_until(cutoff, dest, source)`** follows these steps:
+  1. It validates the cutoff first, refuses a destination inside the data directory, and refuses an input without a `source_file` column.
+  2. It re-checks the SHA-256 of the source.
+  3. It copies the `date <= cutoff` rows into a **unique temporary file** (`tempfile.mkstemp`, one per call) next to `dest`.
+  4. It verifies the copy and re-checks the source again.
+  5. It writes the access record with status `copied` and fsyncs it.
+  6. Only then does it move the temporary file onto `dest` atomically.
+
+  The outcome is all-or-nothing:
+  - **Success:** `dest` holds the verified copy, and the log has a `copied` record.
+  - **Any exception, including an access log that cannot be written:** the temporary file is deleted and `dest` is exactly as it was (absent, or unchanged).
+  - **Failure of the final move after logging:** a second record with status `aborted` is appended.
+
+  Overlapping or concurrent calls in one process never share a temporary file. When several calls write the same `dest`, the last move wins, and the file is always one complete copy. An empty selection is refused.
 - **`read_csv_until(source, cutoff, ...)`** / **`read_es(...)`** re-check the SHA-256 and parse dates strictly (`%Y-%m-%d`, errors raise). They keep rows up to the cutoff and log the read.
 - Every successful read appends a line to the access log (`HOSE_ACCESS_LOG`, default `outputs/access_log.jsonl`, git-ignored). The line records the input name, path, SHA-256, cutoff, row count and min/max date.
+
+## Derivative format of a cutoff copy (`hoseguard.COPY_FORMAT = "hoseguard_cutoff_copy_v1"`)
+
+| Table | Content |
+|---|---|
+| `prices` | The validated table: same schema, rows with `date <= cutoff`, original row order. |
+| `source_files` | **Reconstructed** from the copied rows as `(source_file TEXT PRIMARY KEY, n_rows INTEGER)`, with one row per distinct `prices.source_file`. Its `sum(n_rows)` equals the number of copied rows. The input's own `source_files` content is **not** copied, because it may describe rows after the cutoff; its original schema is also not kept. |
+| `guard_provenance` | Key/value record: format, input name, input SHA-256, manifest vintage and producer, table, cutoff, rows, min/max date, creation time, and a note that `source_files` was reconstructed. |
+
+Other tables of the input are not copied.
+
+`hoseqa.io.verify_raw()` runs on a copy (tested). It reports `columns_match = True`, accurate row and date counts, `source_files` = number of distinct source files in the copy, and `source_file_rows_sum` = number of copied rows. Compatibility with the real input's `source_files` schema remains unverified, because no real input has been read.
 
 ## Manifest format (version 1)
 

@@ -335,10 +335,11 @@ def test_raw_copy_until_success(ddir, tmp_path):
     tables = sorted(r[0] for r in con.execute("select name from sqlite_master where type='table'"))
     con.close()
     assert mx <= "2015-09-30" and n == 3 * len([d for d in SI.synthetic_dates() if d <= "2015-09-30"])
-    assert tables == ["prices", "source_files"]
+    assert tables == ["guard_provenance", "prices", "source_files"]
     assert not list((tmp_path / "work").glob(".*partial*"))
     log = [json.loads(x) for x in open(os.environ["HOSE_ACCESS_LOG"])]
     assert log[-1]["sha256"] == v.sha256 and log[-1]["max_date"] <= log[-1]["cutoff"] == "2015-09-30" and log[-1]["input"] == "cafef_raw"
+    assert log[-1]["status"] == "copied"
 
 
 def test_bare_path_and_legacy_call_rejected(ddir, tmp_path):

@@ -40,6 +40,45 @@ Scope approved by the user after GPT-6 reviewed the Phase 3A.1 audit (`docs/PHAS
 - `tests/conftest.py`: the four archival tests in `tests/test_phase3a1.py` that need excluded artefacts are now reported as **SKIPPED with an explicit reason** instead of erroring. They are not reported as passed.
 - `docs/DATA_MANIFEST.md`: input rules, the manifest format and the data-owner procedure.
 
+### Review corrections (GPT-6 review of PR 1)
+
+Three findings were fixed in `hoseguard/__init__.py` (`raw_copy_until`).
+
+1. **The access log was written after the destination was replaced.** A logging failure was reported as a failure while `dest` had already changed.
+   - The access record (status `copied`) is now written and fsynced **before** the atomic move.
+   - Any exception, a logging failure included, leaves `dest` exactly as before (absent, or unchanged).
+   - A failure of the final move after logging appends an `aborted` record.
+   - `log_access` gains a `status` field.
+2. **The temporary filename was PID-only, so overlapping calls in one process collided.**
+   - Temporary files now come from `tempfile.mkstemp` in the destination directory, unique per call.
+   - The old "unlink an existing temporary file" step, which could delete another call's file, is removed.
+3. **The `source_files` table was recreated empty.** Under `hoseqa.io.verify_raw()` that gave `source_files = 0` and `source_file_rows_sum = NULL`. The derivative format is now explicit (`COPY_FORMAT = "hoseguard_cutoff_copy_v1"`):
+   - `source_files` is reconstructed from the copied rows (`source_file`, `n_rows`) and checked to sum to the row count;
+   - the input's `source_files` content is not copied, because it may describe rows after the cutoff;
+   - a new `guard_provenance` table records the derivation;
+   - other input tables are not copied;
+   - an input without a `source_file` column is refused.
+
+   This is documented in `docs/DATA_MANIFEST.md`.
+
+New test file `tests/test_guard_copy_consistency.py` (13 tests, synthetic data only):
+- fault injection on the access log (monkeypatched failure, and a real unwritable log path) and on the final move, each run with the destination **absent** and **existing**;
+- the log is written before `dest` appears;
+- temporary names are unique per call;
+- a nested (overlapping) call writes the same destination;
+- 8 concurrent threads write shared and separate destinations;
+- `verify_raw` compatibility, the input's `source_files` is not carried over, and an input without `source_file` is refused.
+
+The success test in `tests/test_guard_failclosed.py` now expects the `guard_provenance` table and the `copied` status.
+
+Mutation check: all 13 new tests fail on the previous implementation (commit bd2cfcf). The failures are for the reviewed reasons:
+- after a log failure, `dest` exists;
+- the overlapping call raises `FileNotFoundError` on the shared `.partial-<pid>` file;
+- 4 of the 8 concurrent threads fail;
+- `verify_raw` reports 0 source files.
+
+Rerun: `python -m pytest -q -p no:cacheprovider -rs tests/` → **128 passed, 4 skipped** (same environment as below).
+
 ### Behaviour change for legacy scripts (intentional, fail-closed)
 - `scripts/phase3a1_qa.py` calls `raw_copy_until(cut, dest)` without a validated source, so it now raises `InputRejected`.
 - `scripts/phase3a1_build.py` calls `read_es(path, …)` with a bare path, so it now raises `InputRejected`.
@@ -56,7 +95,7 @@ Python 3.13.18 in a scratch venv with numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, s
 python -m pytest -q -p no:cacheprovider -rs tests/
 ```
 
-Result: **115 passed, 4 skipped** (the four archival tests that need excluded artefacts).
+Result at the first PR 1 commit: **115 passed, 4 skipped** (the four archival tests that need excluded artefacts). After the review corrections: **128 passed, 4 skipped**.
 
 Mutation check: the pre-PR `check_cutoff`, under its real 2023-12-29 policy, accepted 24 of the 30 invalid cutoffs in the test list, including `None`, `""`, `"NaT"` and NaN.
 
