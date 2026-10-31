@@ -39,7 +39,13 @@
    "data": "synthetic fixtures only; no market data read",
    "decisions": ["strict research-cutoff validation (NaT/None/non-ISO/out-of-window refused before any input access)", "manifest-based input validation (safe path, size, SHA-256, schema, ISO dates, nothing after 2023-12-29); guard refuses rather than filters", "atomic cutoff copies (no partial copy on failure)", "hard-coded full-dataset path removed from hoseguard"],
    "not_changed": ["QA statistical calibration", "corporate-action reconstruction", "membership logic", "closed hypotheses and their results"],
-   "tests": "no hypothesis test; synthetic guard tests only (tests/test_guard_failclosed.py)"}
+   "tests": "no hypothesis test; synthetic guard tests only (tests/test_guard_failclosed.py)"},
+  {"id": "P3A.1-R2", "date": "2026-10-31", "kind": "infrastructure remediation (PR 2, approved by the user after PR 1 merge)",
+   "data": "synthetic fixtures only; no market data read",
+   "decisions": ["annual expanding-history QA calibration snapshots with fit_end < valid_from and explicit burn-in", "PIT calendar coverage with a configurable active window (no use of final observation dates)", "past-only source-missing baseline with explicit not-assessed state", "PIT batch-OHLC test with prior-year error rates", "multiple-testing policy exposed and required; no default"],
+   "open_statistical_decisions": ["D4 multiple-testing policy (alpha/250 not approved)", "burn-in thresholds", "active window length", "baseline window", "rate estimator", "exclusion of flagged batch days from calibration"],
+   "not_changed": ["legacy Phase 0 QA algorithms (byte-identical)", "corporate-action reconstruction", "price limits", "membership", "industry metadata", "closed hypotheses and their results"],
+   "tests": "no hypothesis test; synthetic PIT invariance tests only (tests/test_pit_calendar_calibration.py)"}
  ],
  "multiple_testing_ledger": {
   "primary_tests_failed": ["P2B q10 leader", "P2D H2C-1"],

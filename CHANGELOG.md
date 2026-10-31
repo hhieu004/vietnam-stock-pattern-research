@@ -2,6 +2,118 @@
 
 All research findings, closed hypotheses (P2B, H2C-1, Phase 3B v1) and their results are unchanged. Original Phase 3A.1 sources are preserved in git history (commit `68e74e3`).
 
+## PR 2 — point-in-time calibration, calendar and batch-error detection (2026-10-31)
+
+Scope approved by the user after PR 1 was merged (`a0b7fa4`). It uses synthetic data only.
+
+This PR does **not** change:
+- corporate-action reconstruction, regulatory price limits, membership or industry metadata;
+- models, Phase 3B, closed hypotheses, or the holdout;
+- any use of CafeF `adjusted_close`.
+
+The new PIT functions are not yet wired into a pipeline, and end-to-end PIT validity is not claimed. The full description is in `docs/PIT_CALIBRATION.md`.
+
+### Added
+- `hoseqa/pit_calibration.py`: annual expanding-history calibration snapshots (schema `pit_qa_calibration_v1`).
+  - Each snapshot has `fit_start`, `fit_end`, `valid_from`, `valid_until`, `snapshot_id`, session/observation/event counts, and a `status` of `ok` or `insufficient_history`.
+  - The invariant `fit_end < valid_from` is enforced by `validate_snapshots` and `lookup`.
+  - `merge_snapshots` is append-only and raises `SnapshotConflict` if an earlier snapshot would be overwritten.
+  - Burn-in values are NaN and are never filled.
+- `hoseqa/pit_multiple_testing.py`: explicit threshold policies `PerTestAlpha`, `FixedFamilyBonferroni` and `SeenSoFarBonferroni`.
+  - Each policy has a documented error-rate claim; time-varying α/k is documented as **not** controlling family-wise error.
+  - **There is no default.** D4 (α/250) is not approved and not chosen.
+- `hoseqa/pit_calendar.py`:
+  - `pit_calendar`: PIT coverage with an explicit, configurable active window and optional dated delisting metadata (effective and public). It does not use any symbol's final observation. The source-missing test uses a past-only baseline, with an explicit not-assessed state instead of the full-sample fallback median.
+  - `attach_gaps_pit`.
+  - `ohlc_error_flags`, which uses the legacy definitions on raw OHLC only.
+  - `pit_batch_days`: the error rate comes from the prior-year snapshot only, so the evaluation day's errors are excluded, and n is the number of traded rows.
+  - `batch_flag_by_date`.
+- `tests/synthetic_market.py`: SYNTHETIC panel (2010–2014). It includes listings, silent exits, delistings with metadata, suspensions (one longer than the active window), sporadic absences, MASS and PARTIAL source-missing days, background and batch OHLC errors, and no-trade rows. It also provides `perturb_after`.
+- `tests/test_pit_calendar_calibration.py`: 95 tests over 14 cutoffs at e2ecca1; 115 tests over 17 cutoffs after the first review corrections; 121 after the second. They cover:
+  - prefix invariance (all three policies) and future-perturbation invariance;
+  - snapshot dating, burn-in, append-only merge, invariant violations;
+  - policy requirement and claims;
+  - active-window and delisting semantics;
+  - detection sanity;
+  - static AST checks (no I/O, no legacy full-sample imports, no `adjusted_close`);
+  - SHA-256 of the unchanged legacy QA sources;
+  - sensitivity checks showing that legacy outputs depend on the future.
+- `.github/workflows/tests.yml`: minimal CI on push to main and on PRs. It runs `pytest -rs tests/` with read-only permissions, no data directory and no secrets. The four archival tests that need excluded artefacts are reported as skipped.
+- `docs/PIT_CALIBRATION.md`: calibration schema, definitions, open statistical decisions and limitations.
+
+### Changed
+- `config/research_ledger.json`: entry `P3A.1-R2` appended.
+
+### Review corrections (GPT-6 review of e2ecca1)
+
+1. **Delisting/re-entry coverage defect** (`pit_calendar`).
+   - The defect: the earliest known delisting of a ticker cut the coverage of **all** its observations, so a re-observed ticker never re-entered the expected set. In the reviewer's example (W=3, observations at sessions 0, 4, 6, delisting known at 2), the missing count at session 5 was 0. It was reproduced before the fix.
+   - The fix: each observation's coverage now ends at the first delisting known **strictly after** it. An observation made on or after a known delisting is a re-entry and starts a new coverage episode. Several delisting records per symbol are supported, and a new column `n_reentry_after_delisting` is added.
+   - Re-entry resumes source-coverage expectation only. Exchange membership is not inferred.
+2. **Unassessed sessions could look like confirmed effective gaps** (`attach_gaps_pit`).
+   - The plain `eff_gap` column is removed. It is replaced by:
+     - `gap_status` (`no_gap`, `resolved` or `unresolved`);
+     - nullable `eff_gap_asof` (`<NA>` when unresolved);
+     - bounds `eff_gap_min` and `eff_gap_max`;
+     - nullable `eff_gap_positive_asof`.
+   - `on_source_missing_day` is now nullable.
+   - New fail-closed accessor `require_resolved_gaps()`, which raises `UnresolvedGapError`.
+3. **FWER wording** (`pit_multiple_testing`).
+   - Every claim is now explicitly nominal. Bonferroni is "nominal/conditional", holding only if the p-values are valid, which is not established here (estimated nulls, Poisson/binomial models, dependence, misspecification).
+   - A new `flag_scope` column on every decision marks flags outside the declared family as `flagged_outside_declared_family`, so they are not presented as confirmed findings.
+   - D4 and all calibration parameters remain unapproved.
+
+New tests (synthetic):
+- **Exact re-entry cases** (four of them): the reviewer's example, two episodes, a delisting known before the first observation, and an observation on the day a delisting becomes known. Each is checked for prefix invariance at every session, and against future re-observations that cannot revise earlier sessions.
+- **Panel scenario Q24:** delisting known 2011-10-03, then re-entry 2012-06-01, then a new absence in April 2013. Three new cutoffs at these boundaries enter the prefix and perturbation suites.
+- **Gaps:** a burn-in gap is unresolved and fails closed; a partially unassessed gap is unresolved.
+- **Flag scope:** flags outside the declared family are labelled.
+
+Mutation check: the e2ecca1 `pit_calendar.py` fails 9 of the targeted new tests, and the e2ecca1 stop rule alone fails 5 re-entry tests.
+
+### Review corrections, round 2 (GPT-6 re-review of 79d38b4)
+
+**Problem.** Outside-family flags propagated into unqualified summaries. `batch_flag_by_date` returned `batch_ohlc_day = True`, and `pit_calendar` returned `missing_tier = MASS/PARTIAL`, even when the flag fell outside the declared Bonferroni family.
+
+**Fix.**
+- **Diagnostic and actionable outputs are separated:**
+  - Raw outcomes are exposed only as diagnostics: `diag_flag_source_missing`, `diag_missing_tier`, `diag_flagged` and `diag_batch_ohlc_day`.
+  - Actionable values come from a new function, `pit_multiple_testing.actionable()`. The actionable columns are `action_source_missing`, `action_missing_tier`, `action_flagged` and `action_batch_ohlc_day`, plus `action_scope`. They are True/False only inside a declared `FixedFamilyBonferroni` family. Otherwise they are `<NA>`, or `NOT_IN_SCOPE` / `NOT_ASSESSED` for the tier.
+  - `batch_flag_by_date` also reports `n_flags_outside_declared_family`.
+- **Unqualified columns are removed:** `flag_source_missing`, `missing_tier`, `flagged` and `batch_ohlc_day`.
+- **Gaps use actionable flags only.** `gap_unassessed` is renamed `gap_unresolved_sessions`. A gap spanning an outside-family or no-family-claim session stays `unresolved`.
+
+**New tests** (synthetic; the declared family size is 120, exhausted before every injected episode):
+- outside-family MASS/PARTIAL days keep their diagnostic flag and tier but are `NOT_IN_SCOPE` / `<NA>` as actions;
+- outside-family batch-error days are `diag_batch_ohlc_day = True` but `action_batch_ohlc_day = <NA>`;
+- a gap spanning an outside-family MASS day is unresolved, whereas the in-family run resolves it as source-missing;
+- policies without a family claim are never actionable;
+- no unqualified columns remain.
+
+The injected-episode detection test now uses an in-family policy for the batch family. With a family of 1500, the batch family (4 checks a day) was exhausted before the 2013 episode, which is exactly the case raised in the review.
+
+**Mutation check.** Making actions ignore the family (the 79d38b4 behaviour) fails 4 of the 5 new targeted tests. The remaining one is a setup assertion.
+
+### Unchanged (verified by SHA-256 test)
+`hoseqa/calendar_qa.py`, `rows.py`, `pipeline.py`, `bands.py`, `adjustment.py`, `universe.py`, `io.py`.
+
+### Mutation check (manual)
+A copy of the new modules was altered in six ways that each introduce future or full-sample dependence:
+- fit on all data;
+- fit including the current year;
+- whole-sample fallback median;
+- Bonferroni over file length;
+- last-observation span;
+- centred baseline.
+
+Every one is caught by the invariance tests, the targeted tests, or the snapshot invariants. The last-observation mutant was initially **not** caught; the long Q12 suspension scenario was then added to the generator.
+
+### Tests run
+```
+HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/
+```
+Result at e2ecca1: **242 passed, 4 skipped** (147 PR 1 + 95 new). After the first review corrections: **262 passed, 4 skipped** (147 + 115). After the second: **268 passed, 4 skipped** (147 + 121). In every run the 4 skipped tests are the archival tests that need excluded artefacts. Environment: Python 3.13.18, numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, pytest 9.2.0 (scratch venv).
+
 ## PR 1 — fail-closed input protection and data manifest (2026-10-31)
 
 Scope approved by the user after GPT-6 reviewed the Phase 3A.1 audit (`docs/PHASE3A1_PIT_QA_AUDIT_AND_PLAN.md`). Infrastructure only. This PR does not touch QA calibration, corporate-action reconstruction, membership logic, models, Phase 3B or the holdout. It uses synthetic data only.
