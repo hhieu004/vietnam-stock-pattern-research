@@ -28,3 +28,7 @@ __pycache__/
 # Generated outputs
 outputs/
 logs/
+
+# Allow reviewed historical exchange metadata only
+!metadata/exchange_records_verified.csv
+!metadata/recovered_hose_spells.csv
