@@ -2,6 +2,81 @@
 
 All research findings, closed hypotheses (P2B, H2C-1, Phase 3B v1) and their results are unchanged. Original Phase 3A.1 sources are preserved in git history (commit `68e74e3`).
 
+## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
+
+Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:
+- market data or the holdout;
+- corporate-action reconstruction, membership, models or Phase 3B;
+- D4/A1;
+- any legacy algorithm (SHA-256 tests).
+
+Full description: `docs/PRICE_LIMIT_REGIMES.md`.
+
+### Added
+- `metadata/price_limit_regimes.csv`: 11 dated, evidence-labelled regimes for HOSE, HNX and UPCoM, covering regular sessions, first trading days and resumptions.
+- `metadata/tick_size_regimes.csv`: 8 tick-schedule rows.
+- Narrow `.gitignore` exceptions for the two CSVs.
+- **No row is `PRIMARY_VERIFIED`**: original documents could not be read in this session (§6 of the doc). Rows are `SECONDARY_CONTEMPORANEOUS`, `SECONDARY_RETROSPECTIVE` or `UNVERIFIED`, with undated rows only allowed as `UNVERIFIED`.
+- `hoseqa/pit_price_limits.py`: schema and evidence validation (`RegimeTable`) and strict as-of lookups. A rule is used only if all of these hold:
+  - it is effective;
+  - its evidence is at least the required `min_evidence` (no default);
+  - it was public by `asof`; rows published later are invisible;
+  - it is confirmed for the date.
+
+  Otherwise the lookup returns an explicit UNKNOWN, UNVERIFIED or CONFLICT state. The module also provides:
+  - a cross-venue plausible maximum, kept separate from venue limits;
+  - an unknown-venue state that never defaults to HOSE;
+  - tick lookup;
+  - an analytic one-tick tolerance, used only when the tick is OK;
+  - a fail-closed `band_check`;
+  - conflict and coverage reports.
+- `hosemeta/price_limits.py`: loader for the committed tables.
+- `hoseqa/retro_band_diagnostics.py`: the legacy band discovery and change point, unchanged, labelled `retrospective_descriptive`; the lookups refuse its output.
+- `tests/test_pit_price_limits.py`: 56 synthetic tests. They cover:
+  - boundary sessions around 2008-08-18 and 2013-01-15;
+  - publication dates before and after effective dates;
+  - missing public dates;
+  - backdating rejected;
+  - conflicts, gaps, unknown venues, special and unknown sessions;
+  - the cross-venue maximum;
+  - tick brackets;
+  - band checks;
+  - prefix invariance and future perturbation, for both OHLCV and regime tables (6 cutoffs);
+  - static no-legacy/no-I/O checks;
+  - the retrospective label;
+  - SHA-256 of the legacy and PR 2 modules.
+- `docs/PRICE_LIMIT_REGIMES.md`: evidence table, coverage report, January 2013 analysis, access limits and open decisions E1, E2, P1, T1, S1, U1.
+- `config/research_ledger.json`: entry `P3A.1-R3` appended.
+
+### Findings
+- **January 2013.** Contemporaneous secondary sources (SHS 2013-01-11, KIS, Tiền Phong, CTS 2013-01-10, CafeF) put the HOSE ±5%→±7% and HNX ±7%→±10% change at the **2013-01-15** session. The legacy 2013-01-16 was a full-sample fitted change point, not a regulatory date. Why the fit was one session late is not determined: a synthetic illustration did not reproduce it, and real data is needed.
+- **Coverage at `SECONDARY_CONTEMPORANEOUS`:**
+  - HOSE regular sessions are OK from 2009-10-28 to 2021-07-05, then unverified continuation.
+  - HNX is OK until 2013-01-15, then unverified continuation, because no dated later confirmation was found.
+  - Special sessions and pre-2016 ticks are unknown.
+
+### Bugs found while building
+- `~` applied to a Python bool gave -2 (truthy), so the evidence filter was ineffective. Caught by the first smoke run and fixed.
+- A future-published row changed the *reason* state of earlier as-of lookups. Caught by the table-perturbation test; such rows are now invisible.
+- My own tick metadata listed an undated row as secondary. Caught by validation and corrected to UNVERIFIED.
+
+### Mutation check (manual)
+Six faults were injected into a copy of the lookup module:
+- ignore the public date;
+- keep a trace of future rows;
+- ignore `confirmed_through`;
+- default unknown venues to HOSE;
+- drop conflict detection;
+- ignore evidence levels.
+
+Each one fails between 5 and 12 tests.
+
+### Tests run
+```
+HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/
+```
+Result: **324 passed, 4 skipped** (268 earlier tests plus 56 new; the 4 skipped are the archival tests that need excluded artefacts).
+
 ## PR 2 — point-in-time calibration, calendar and batch-error detection (2026-10-31)
 
 Scope approved by the user after PR 1 was merged (`a0b7fa4`). It uses synthetic data only.
