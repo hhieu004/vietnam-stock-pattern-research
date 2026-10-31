@@ -2,6 +2,175 @@
 
 All research findings, closed hypotheses (P2B, H2C-1, Phase 3B v1) and their results are unchanged. Original Phase 3A.1 sources are preserved in git history (commit `68e74e3`).
 
+## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
+
+Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:
+- market data or the holdout;
+- corporate-action reconstruction, membership, models or Phase 3B;
+- D4/A1;
+- any legacy algorithm (SHA-256 tests).
+
+Full description: `docs/PRICE_LIMIT_REGIMES.md`.
+
+### Added
+- `metadata/price_limit_regimes.csv`: 11 dated, evidence-labelled regimes for HOSE, HNX and UPCoM, covering regular sessions, first trading days and resumptions.
+- `metadata/tick_size_regimes.csv`: 8 tick-schedule rows.
+- Narrow `.gitignore` exceptions for the two CSVs.
+- **No row is `PRIMARY_VERIFIED`**: original documents could not be read in this session (§6 of the doc). Rows are `SECONDARY_CONTEMPORANEOUS`, `SECONDARY_RETROSPECTIVE` or `UNVERIFIED`, with undated rows only allowed as `UNVERIFIED`.
+- `hoseqa/pit_price_limits.py`: schema and evidence validation (`RegimeTable`) and strict as-of lookups. A rule is used only if all of these hold:
+  - it is effective;
+  - its evidence is at least the required `min_evidence` (no default);
+  - it was public by `asof`; rows published later are invisible;
+  - it is confirmed for the date.
+
+  Otherwise the lookup returns an explicit UNKNOWN, UNVERIFIED or CONFLICT state. The module also provides:
+  - a cross-venue plausible maximum, kept separate from venue limits;
+  - an unknown-venue state that never defaults to HOSE;
+  - tick lookup;
+  - an analytic one-tick tolerance, used only when the tick is OK;
+  - a fail-closed `band_check`;
+  - conflict and coverage reports.
+- `hosemeta/price_limits.py`: loader for the committed tables.
+- `hoseqa/retro_band_diagnostics.py`: the legacy band discovery and change point, unchanged, labelled `retrospective_descriptive`; the lookups refuse its output.
+- `tests/test_pit_price_limits.py`: 56 synthetic tests at 98895c9 (71 after the first review corrections, 94 after the second). They cover:
+  - boundary sessions around 2008-08-18 and 2013-01-15;
+  - publication dates before and after effective dates;
+  - missing public dates;
+  - backdating rejected;
+  - conflicts, gaps, unknown venues, special and unknown sessions;
+  - the cross-venue maximum;
+  - tick brackets;
+  - band checks;
+  - prefix invariance and future perturbation, for both OHLCV and regime tables (6 cutoffs);
+  - static no-legacy/no-I/O checks;
+  - the retrospective label;
+  - SHA-256 of the legacy and PR 2 modules.
+- `docs/PRICE_LIMIT_REGIMES.md`: evidence table, coverage report, January 2013 analysis, access limits and open decisions E1, E2, P1, T1, S1, U1.
+- `config/research_ledger.json`: entry `P3A.1-R3` appended.
+
+### Findings
+- **January 2013.** Contemporaneous secondary sources (SHS 2013-01-11, KIS, Tiền Phong, CTS 2013-01-10, CafeF) put the HOSE ±5%→±7% and HNX ±7%→±10% change at the **2013-01-15** session. The legacy 2013-01-16 was a full-sample fitted change point, not a regulatory date. Why the fit was one session late is not determined: a synthetic illustration did not reproduce it, and real data is needed.
+- **Coverage at `SECONDARY_CONTEMPORANEOUS`:**
+  - HOSE regular sessions are OK from 2009-10-28 to 2021-07-05, then unverified continuation.
+  - HNX is OK until 2013-01-15, then unverified continuation, because no dated later confirmation was found.
+  - Special sessions and pre-2016 ticks are unknown.
+
+### Bugs found while building
+- `~` applied to a Python bool gave -2 (truthy), so the evidence filter was ineffective. Caught by the first smoke run and fixed.
+- A future-published row changed the *reason* state of earlier as-of lookups. Caught by the table-perturbation test; such rows are now invisible.
+- My own tick metadata listed an undated row as secondary. Caught by validation and corrected to UNVERIFIED.
+
+### Mutation check (manual)
+Six faults were injected into a copy of the lookup module:
+- ignore the public date;
+- keep a trace of future rows;
+- ignore `confirmed_through`;
+- default unknown venues to HOSE;
+- drop conflict detection;
+- ignore evidence levels.
+
+Each one fails between 5 and 12 tests.
+
+### Tests run
+```
+HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/
+```
+Result: **324 passed, 4 skipped** (268 earlier tests plus 56 new; the 4 skipped are the archival tests that need excluded artefacts).
+
+### PR 3 review corrections (GPT-6 review of 98895c9)
+
+1. **Blocker: later verification was mixed into the as-of state.** `confirmed_through`, which may rest on documents published years later, gated `state=OK`.
+   - The column is removed from the rule tables. Verification now lives in `metadata/regime_confirmations.csv`, where every record carries its own `source_published` date.
+   - The actionable state uses only what was available at `asof`. That covers rules visible at `asof`, rule ends knowable at `asof` (a successor visible), and, under the required `continuation_policy`, only confirmations published by `asof`.
+   - The two policies are `presume_until_superseded` and `require_confirmation_published_by_asof`. Neither is a default; **P1 is open**.
+   - The archival view is separated into diagnostic columns: `retro_state`, `retro_limit_pct`, `retro_regime_id`, `retro_confirmed_through` and `retro_differs`.
+   - New tests check that adding, extending or removing a 2021 verification of a 2013 rule, or removing every reference confirmation published from 2016 on, leaves earlier actionable results unchanged under both policies, while the retrospective view changes.
+2. **Blocker: `band_check` silently assumed `session_type="regular"`.**
+   - A missing `session_type` column now raises.
+   - Missing, `unknown` or unrecognised values give `UNKNOWN_SESSION_TYPE`.
+   - Unverified first-day and resumption sessions give `UNKNOWN_NO_RULE`.
+   - None of these can yield `beyond_band_asof` True or False. New tests cover missing, unknown, special and mixed session types.
+3. **Evidence.**
+   - The 2013 *decisions* (HOSE 01/2013/QĐ-SGDHCM; HNX 18/QĐ-SGDHN, cited by BMSC as 18/2013/QĐ-SGDHN) are now distinguished from the exchange *notices* (39/2013/SGDHCM-TV; 18/TB-SGDHN).
+   - HNX notice 654/TB-SGDHN (UPCoM ±15%) is added.
+   - The official SSC notices (2015-06-23 and 2015-06-25) and HNX Decision 383/QĐ-SGDHN cited by GPT-6 are recorded as **not inspected**: `ssc.gov.vn` and `bmsc.com.vn` are blocked in this session, and web search did not surface them. **No row was upgraded to PRIMARY_VERIFIED.**
+   - HOSE Decision 342/QĐ-SGDHCM (2016-08-22; ±7%) is added as a dated confirmation.
+4. **Wording.** The coverage report counts **weekdays, not verified trading sessions**, and states so.
+
+Rule ends are now honoured only when knowable at `asof`. As a result, under `presume_until_superseded` a change published after its effective date keeps the old value as of those dates, with `retro_differs = True`.
+
+**Mutation check (manual).** Each of these faults fails between 4 and 13 tests:
+- confirmations ignoring their publication date;
+- the old confirmed-through gate;
+- rule ends always honoured;
+- a default `regular` session;
+- unknown sessions treated as regular;
+- public dates ignored.
+
+**Rerun:** **339 passed, 4 skipped** (268 + 71).
+
+### PR 3 review corrections, round 2 (GPT-6 re-review of 40a0879)
+
+**Blocker: a future unpublished successor changed an earlier as-of decision.**
+- `_resolve` used the presence of a later successor row to decide whether a rule's `effective_end` applied.
+- The GPT-6 counterexample was reproduced exactly. Old HOSE rule ±5%, effective 2010-01-04 to 2010-06-30; query date and `asof` 2010-07-15. With the old rule alone the result was `UNKNOWN_NO_RULE`. Adding a ±7% successor effective and published on 2010-08-02 changed it to `OK 5%`.
+
+**Fix:**
+- The successor logic is removed, and each row is resolved independently.
+- The end of a rule now has its own provenance, `end_known_date` and `end_known_basis`, added to both rule tables. An end published after `asof` is invisible, so the rule continues as known at `asof`. An end whose public date is not established gives `UNKNOWN_EXPIRY_PUBLIC_DATE` (fail closed), unless the explicit `allow_public_at_effective` is set.
+- Reference values: the HOSE ±5% and HNX ±7% ends were known on 2013-01-10; the UPCoM ±10% end on 2015-07-01 (upper bound); the HOSE pre-2016 tick ends on 2016-08-25. The coverage report is unchanged.
+
+**New synthetic tests:**
+- the exact counterexample for limits and for ticks, under both policies and three end-knowledge cases;
+- future rows, including successors, overlaps, and rows effective before and after the cutoff, added to the reference limit table (6 cutoffs) and tick table (8 cutoffs);
+- randomised synthetic tables with future rows added or removed;
+- rows with an unknown public date;
+- `end_known` validation.
+
+**Mutation check:** three faults were tried, each failing between 7 and 13 tests:
+- successor-presence dependence;
+- an end honoured regardless of when it was known;
+- successor visibility taken from the table, which is the 40a0879 logic.
+
+**Rerun:** **362 passed, 4 skipped** (268 + 94).
+
+### PR 3 review corrections, round 3 (GPT-6 re-review of 7430058)
+
+**Remaining issue: retrospective expiry metadata on an existing rule changed an earlier as-of decision.**
+- GPT-6's paired-table counterexample was reproduced exactly:
+  - TABLE A is an open-ended HOSE ±5% rule, effective and published 2010-01-04. It gives `OK 5%` on 2010-07-15.
+  - TABLE B is the same row with `effective_end` = 2010-06-30 and a blank `end_known_date`. It gave `UNKNOWN_EXPIRY_PUBLIC_DATE`.
+
+**Fix:**
+- An `effective_end` without an established `end_known_date` is now retrospectively learned expiry metadata. It is honoured only in the `retro_*` view.
+- In the actionable view, the rule continues as known at `asof`, subject to `continuation_policy`.
+- The state `UNKNOWN_EXPIRY_PUBLIC_DATE` is removed.
+- Ends with an `end_known_date` are unchanged: they are honoured only from that date.
+- **Documented exceptions:**
+  - With the explicit E2 assumption `allow_public_at_effective=True`, the end counts as public from the session after `effective_end`.
+  - A continuing rule plus a visible successor with a different value gives `CONFLICT` (fail closed).
+- The reference tables and coverage report are unchanged, because every recorded end has an `end_known_date`.
+- Residual uncertainty is documented in `docs/PRICE_LIMIT_REGIMES.md` §8.
+
+**New and updated synthetic tests:**
+- Exact paired-table insertion/removal of same-row expiry metadata, for limits and ticks, under both continuation policies. Two variants are covered: a blank `end_known_date`, and an `end_known_date` later than every `asof`. Each case compares the full actionable frame (every non-`retro_*` column, including `asof_confirmed_through`) over all 2010 sessions, at the default and fixed `asof`. It also checks that `retro_*` honours the end.
+- For `end_known_date` > cutoff (two cutoffs), the full actionable frame is invariant for limits and ticks, under both policies, with and without E2. The end is honoured from `end_known_date`.
+- The E2 exception is tested explicitly.
+- Unknown-publication end plus a visible successor gives `CONFLICT` (limits and ticks, both policies).
+- `syn_tick_rows` now accepts synthetic confirmations.
+- Three earlier expectations were updated from `UNKNOWN_EXPIRY_PUBLIC_DATE`:
+  - `test_publication_following_effective_date` now expects `OK 5`, then `CONFLICT`;
+  - the blank-`end_known` case in the two future-successor counterexample tests now expects `OK`.
+
+**Mutation check (manual, scratch copy):** each fault fails between 5 and 17 of the 28 selected tests:
+- an unknown-publication end treated as ended;
+- `end_known_date` ignored;
+- E2 overriding a known `end_known_date`;
+- the round-2 fail-closed behaviour restored (unknown end blocks the action);
+- `retro_*` ignoring ends.
+
+**Rerun:** **377 passed, 4 skipped** (268 + 109).
+
 ## PR 2 — point-in-time calibration, calendar and batch-error detection (2026-10-31)
 
 Scope approved by the user after PR 1 was merged (`a0b7fa4`). It uses synthetic data only.

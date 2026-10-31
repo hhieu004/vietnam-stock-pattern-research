@@ -32,3 +32,6 @@ logs/
 # Allow reviewed historical exchange metadata only
 !metadata/exchange_records_verified.csv
 !metadata/recovered_hose_spells.csv
+!metadata/price_limit_regimes.csv
+!metadata/tick_size_regimes.csv
+!metadata/regime_confirmations.csv
