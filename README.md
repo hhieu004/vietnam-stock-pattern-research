@@ -22,3 +22,7 @@ Before any run, configure the code to accept a research-data directory containin
 ### Important
 
 Keep research data outside GitHub. Ignore rules already exist in the target repository. Ensure metadata CSVs can be committed via narrowly scoped `.gitignore` exceptions, never by unignoring all CSV files.
+
+### Guarded inputs (PR 1)
+
+Research inputs are read only through `hoseguard`. Inputs must sit in `HOSE_DATA_DIR` and be listed in a `data_manifest.json`. They must be pre-trimmed to rows dated on or before 2023-12-29. The guard refuses any non-compliant file; it does not filter it. See `docs/DATA_MANIFEST.md` and `CHANGELOG.md`.

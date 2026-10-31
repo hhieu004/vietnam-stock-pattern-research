@@ -34,7 +34,12 @@
    "tests": "descriptive refit of frozen specifications; no new hypothesis"},
   {"id": "P3B-v1", "date": "2026-10-30", "kind": "protocol draft", "result": "rejected (ASTRA review NO-GO accepted by the user 2026-10-31)", "status": "not run"},
   {"id": "P3A.1", "date": "2026-10-31", "kind": "infrastructure remediation", "decisions": ["PIT membership engine", "end-to-end truncation test", "holdout access audit", "cutoff enforcement (hoseguard)"],
-   "tests": "no hypothesis test; frozen specification refit on the corrected universe for comparison only"}
+   "tests": "no hypothesis test; frozen specification refit on the corrected universe for comparison only"},
+  {"id": "P3A.1-R1", "date": "2026-10-31", "kind": "infrastructure remediation (PR 1, approved by the user after GPT-6 review of the audit)",
+   "data": "synthetic fixtures only; no market data read",
+   "decisions": ["strict research-cutoff validation (NaT/None/non-ISO/out-of-window refused before any input access)", "manifest-based input validation (safe path, size, SHA-256, schema, ISO dates, nothing after 2023-12-29); guard refuses rather than filters", "atomic cutoff copies (no partial copy on failure)", "hard-coded full-dataset path removed from hoseguard"],
+   "not_changed": ["QA statistical calibration", "corporate-action reconstruction", "membership logic", "closed hypotheses and their results"],
+   "tests": "no hypothesis test; synthetic guard tests only (tests/test_guard_failclosed.py)"}
  ],
  "multiple_testing_ledger": {
   "primary_tests_failed": ["P2B q10 leader", "P2D H2C-1"],
