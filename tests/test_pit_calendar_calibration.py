@@ -1,0 +1,403 @@
+"""PR 2: point-in-time calibration, calendar coverage and batch-OHLC detection. SYNTHETIC data only
+(tests/synthetic_market.py). The config values below are test settings, not approved research parameters."""
+import ast
+import hashlib
+import inspect
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from pandas.testing import assert_frame_equal
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hoseqa import pit_calendar as PC, pit_calibration as CB, pit_multiple_testing as MT  # noqa: E402
+from hoseqa import calendar_qa as LEGACY_CAL, rows as LEGACY_ROWS  # noqa: E402  (legacy, for comparison only)
+import synthetic_market as SM  # noqa: E402
+
+CAL_CFG = PC.CalendarConfig(active_window_sessions=63, baseline_window_sessions=21, baseline_min_sessions=5,
+                            mass_missing_share=0.5)
+FIT_CFG = CB.CalibrationConfig(min_sessions=250, min_obs=1000, estimator="jeffreys")
+POLICIES = [MT.PerTestAlpha(0.01), MT.FixedFamilyBonferroni(0.01, 1500), MT.SeenSoFarBonferroni(0.01)]
+
+# >= 5 cutoffs: burn-in, year boundaries, source-missing days, suspensions, batch-error episodes, delisting metadata
+CUTOFFS = {
+    "burn_in_first_sessions": "2010-01-08",
+    "burn_in_calibration_year": "2010-11-30",
+    "suspension_Q03": "2011-03-01",
+    "mass_missing_day": "2011-06-15",
+    "batch_episode_day": "2011-11-09",
+    "year_end": "2011-12-30",
+    "year_start_new_snapshot": "2012-01-02",
+    "delisting_effective_Q22": "2012-04-02",
+    "partial_missing_day": "2012-09-12",
+    "suspension_Q07": "2013-01-15",
+    "batch_episode_2": "2013-10-02",
+    "long_suspension_Q12_beyond_window": "2013-11-29",
+    "delisting_not_yet_public_Q23": "2014-09-05",
+    "late": "2014-12-30",
+}
+
+
+@pytest.fixture(scope="module")
+def panel():
+    return SM.make_panel()
+
+
+def run_all(df, policy=POLICIES[1]):
+    cal = PC.pit_calendar(df, CAL_CFG, policy, SM.delistings())
+    gaps = PC.attach_gaps_pit(df[["symbol", "date"]], cal)
+    batch, snaps = PC.pit_batch_days(df, FIT_CFG, policy)
+    return cal, gaps, batch, snaps
+
+
+def upto(x, c, col="date"):
+    return x[pd.to_datetime(x[col]) <= pd.Timestamp(c)].reset_index(drop=True)
+
+
+@pytest.fixture(scope="module")
+def full(panel):
+    return {p.name: run_all(panel, p) for p in POLICIES}
+
+
+# ---------------------------------------------------------------- prefix and future-perturbation invariance
+
+@pytest.mark.parametrize("policy", POLICIES, ids=lambda p: p.name)
+@pytest.mark.parametrize("label", list(CUTOFFS))
+def test_prefix_invariance(panel, full, policy, label):
+    c = CUTOFFS[label]
+    cal, gaps, batch, snaps = run_all(panel[panel.date <= c], policy)
+    fcal, fgaps, fbatch, fsnaps = full[policy.name]
+    assert cal.date.max() == pd.Timestamp(c)
+    assert_frame_equal(cal, upto(fcal, c))
+    assert_frame_equal(gaps, upto(fgaps, c))
+    assert_frame_equal(batch, upto(fbatch, c))
+    assert_frame_equal(snaps, CB.snapshots_asof(fsnaps, c))
+
+
+@pytest.mark.parametrize("label", list(CUTOFFS))
+def test_future_perturbation_invariance(panel, full, label):
+    c = CUTOFFS[label]
+    pert = SM.perturb_after(panel, c)
+    assert pert[pert.date > c].shape != panel[panel.date > c].shape          # the future really changed
+    pol = POLICIES[1]
+    cal, gaps, batch, snaps = run_all(pert, pol)
+    fcal, fgaps, fbatch, fsnaps = full[pol.name]
+    assert_frame_equal(upto(cal, c), upto(fcal, c))
+    assert_frame_equal(upto(gaps, c), upto(fgaps, c))
+    assert_frame_equal(upto(batch, c), upto(fbatch, c))
+    assert_frame_equal(CB.snapshots_asof(snaps, c), CB.snapshots_asof(fsnaps, c))
+
+
+def _legacy_calendar(df):
+    d = df[["symbol", "date"]].copy()
+    d["di"] = np.searchsorted(np.sort(d.date.unique()), d.date.to_numpy())
+    return LEGACY_CAL.build_calendar(d, 21, 0.01, 0.5)
+
+
+def _legacy_batch(df):
+    f = PC.ohlc_error_flags(df)
+    f["di"] = np.searchsorted(np.sort(f.date.unique()), f.date.to_numpy())
+    return LEGACY_ROWS.batch_days(f, 0.01)
+
+
+def test_harness_detects_full_sample_dependence_in_legacy(panel):
+    """Sanity check of the test design: the same random perturbations DO change legacy full-sample outputs
+    before the cutoff for some cutoffs, so the invariance tests above can detect future dependence."""
+    cal_changed = batch_changed = 0
+    for c in CUTOFFS.values():
+        pert = SM.perturb_after(panel, c)
+        cal_changed += not upto(_legacy_calendar(panel), c).equals(upto(_legacy_calendar(pert), c))
+        la, lb = upto(_legacy_batch(panel), c), upto(_legacy_batch(pert), c)
+        batch_changed += bool(len(la) or len(lb)) and not la.equals(lb)
+    assert cal_changed >= 1 and batch_changed >= 1
+
+
+def test_targeted_last_observation_dependence(panel):
+    """A symbol absent for the W + 20 sessions up to the cutoff: legacy 'in span' (first <= t <= LAST record) depends
+    on whether it trades again AFTER the cutoff; the PIT expected set does not."""
+    c = pd.Timestamp("2013-06-28")
+    s = np.sort(panel.date.unique())
+    G = CAL_CFG.active_window_sessions + 20
+    gap_start = s[np.searchsorted(s, c.to_datetime64()) - (G - 1)]
+    base = panel[~((panel.symbol == "Q05") & (panel.date >= gap_start) & (panel.date <= c))]
+    gone = base[~((base.symbol == "Q05") & (base.date > c))]               # never returns
+    leg_a, leg_b = upto(_legacy_calendar(base), c), upto(_legacy_calendar(gone), c)
+    assert (leg_a.n_in_span != leg_b.n_in_span).sum() >= G - 1           # legacy: depends on later observations
+    pit = [upto(PC.pit_calendar(x, CAL_CFG, MT.PerTestAlpha(0.01)), c) for x in (base, gone)]
+    assert_frame_equal(pit[0], pit[1])                                      # PIT: identical
+
+
+def test_targeted_future_errors_change_legacy_rate_not_pit(panel):
+    c = pd.Timestamp("2012-12-31")
+    bad = panel.copy()
+    m = (bad.date > c) & (bad.volume_match > 0)
+    bad.loc[m, ["high", "low"]] = bad.loc[m, ["low", "high"]].to_numpy()    # every later traded row has high < low
+    la, lb = upto(_legacy_batch(panel), c), upto(_legacy_batch(bad), c)
+    assert not la.equals(lb)                                                # legacy pooled rate uses the future
+    pa = upto(PC.pit_batch_days(panel, FIT_CFG, MT.PerTestAlpha(0.01))[0], c)
+    pb = upto(PC.pit_batch_days(bad, FIT_CFG, MT.PerTestAlpha(0.01))[0], c)
+    assert_frame_equal(pa, pb)
+
+
+# ---------------------------------------------------------------- calibration snapshots
+
+def test_snapshots_dated_strictly_before_use(full):
+    _, _, batch, snaps = full["fixed_family_bonferroni"]
+    CB.validate_snapshots(snaps)
+    fit = snaps.fit_end.notna()
+    assert (snaps.fit_end[fit] < snaps.valid_from[fit]).all()
+    assert (snaps.valid_from.dt.strftime("%m-%d") == "01-01").all()
+    used = batch.merge(snaps[["snapshot_id", "fit_end", "valid_from"]], on="snapshot_id")
+    assert len(used) == len(batch)
+    assert (used.fit_end.isna() | (used.fit_end < used.date)).all() and (used.valid_from <= used.date).all()
+
+
+def test_burn_in_is_explicit_and_never_filled(full):
+    cal, _, batch, snaps = full["fixed_family_bonferroni"]
+    first = snaps[snaps.valid_from == "2010-01-01"]
+    assert (first.status == CB.STATUS_INSUFFICIENT).all() and first.value.isna().all() and first.fit_end.isna().all()
+    assert (snaps[snaps.valid_from >= "2011-01-01"].status == CB.STATUS_OK).all()
+    b10 = batch[batch.date.dt.year == 2010]
+    assert (b10.test_status == PC.NOT_ASSESSED).all() and b10.flagged.isna().all() and b10.p0.isna().all()
+    assert b10.pvalue.isna().all() and b10.threshold.isna().all() and (b10.test_index == 0).all()
+    head = cal.iloc[:CAL_CFG.baseline_min_sessions]
+    assert (head.test_status == PC.NOT_ASSESSED).all() and head.flag_source_missing.isna().all()
+    assert head.missing_baseline.isna().all() and (head.missing_tier == "NOT_ASSESSED").all()
+    assert (cal.iloc[CAL_CFG.baseline_min_sessions:].test_status == PC.ASSESSED).all()
+
+
+def test_insufficient_history_when_thresholds_not_met(panel):
+    strict = CB.CalibrationConfig(min_sessions=10_000, min_obs=1, estimator="mle")
+    batch, snaps = PC.pit_batch_days(panel, strict, MT.PerTestAlpha(0.01))
+    assert (snaps.status == CB.STATUS_INSUFFICIENT).all() and snaps.value.isna().all()
+    assert batch.flagged.isna().all() and (batch.test_status == PC.NOT_ASSESSED).all()
+
+
+def test_trailing_window_option(panel):
+    cfg = CB.CalibrationConfig(min_sessions=100, min_obs=100, estimator="mle", max_history_years=1)
+    _, snaps = PC.pit_batch_days(panel, cfg, MT.PerTestAlpha(0.01))
+    s = snaps[snaps.status == CB.STATUS_OK]
+    assert (s.fit_start >= s.valid_from - pd.DateOffset(years=1)).all() and (s.n_sessions <= 262).all()
+
+
+def test_estimators():
+    d = pd.DataFrame({"date": pd.bdate_range("2011-01-03", "2011-12-30"), "events": 0, "trials": 10})
+    d = pd.concat([d, pd.DataFrame({"date": [pd.Timestamp("2012-01-02")], "events": [0], "trials": [10]})])
+    mle = CB.build_rate_snapshots(d, "x", CB.CalibrationConfig(250, 1000, "mle"))
+    jef = CB.build_rate_snapshots(d, "x", CB.CalibrationConfig(250, 1000, "jeffreys"))
+    assert mle[mle.valid_from == "2012-01-01"].value.iloc[0] == 0.0
+    assert jef[jef.valid_from == "2012-01-01"].value.iloc[0] == pytest.approx(0.5 / (10 * 260 + 1))
+
+
+def test_merge_snapshots_append_only(panel):
+    _, early = PC.pit_batch_days(panel[panel.date <= "2012-06-29"], FIT_CFG, MT.PerTestAlpha(0.01))
+    _, late = PC.pit_batch_days(panel, FIT_CFG, MT.PerTestAlpha(0.01))
+    merged = CB.merge_snapshots(early, late)                     # earlier snapshots identical -> append later ones
+    assert_frame_equal(merged.sort_values("snapshot_id").reset_index(drop=True),
+                       late.sort_values("snapshot_id").reset_index(drop=True))
+    tampered = early.copy()
+    i = tampered.index[tampered.status == CB.STATUS_OK][0]
+    tampered.loc[i, "value"] = tampered.loc[i, "value"] * 1.5
+    with pytest.raises(CB.SnapshotConflict):
+        CB.merge_snapshots(tampered, late)
+    refit = late.copy()                                          # an earlier snapshot "recomputed" with later data
+    j = refit.index[(refit.valid_from == "2012-01-01") & (refit.status == CB.STATUS_OK)][0]
+    refit.loc[j, ["n_sessions", "fit_end"]] = [999, pd.Timestamp("2011-12-30")]
+    with pytest.raises(CB.SnapshotConflict):
+        CB.merge_snapshots(early, refit)
+
+
+def test_validate_rejects_bad_dating(full):
+    snaps = full["per_test_alpha"][3].copy()
+    k = snaps.index[snaps.fit_end.notna()][0]
+    bad = snaps.copy(); bad.loc[k, "fit_end"] = bad.loc[k, "valid_from"]
+    with pytest.raises(CB.SnapshotInvariantError, match="strictly earlier"):
+        CB.validate_snapshots(bad)
+    bad2 = snaps.copy(); bad2.loc[k, "value"] = np.nan
+    with pytest.raises(CB.SnapshotInvariantError, match="NaN"):
+        CB.validate_snapshots(bad2)
+    with pytest.raises(CB.SnapshotInvariantError):
+        CB.validate_snapshots(snaps.drop(columns="fit_end"))
+
+
+def test_lookup_refuses_missing_or_future_fitted_snapshots(full):
+    snaps = full["per_test_alpha"][3]
+    p = "batch_error_rate:f_high_lt_low"
+    with pytest.raises(KeyError):
+        CB.lookup(snaps, p, [pd.Timestamp("2016-03-01")])
+    bad = snaps.copy()
+    k = bad.index[(bad.param == p) & (bad.valid_from == "2012-01-01")][0]
+    bad.loc[k, "fit_end"] = pd.Timestamp("2012-06-29")
+    with pytest.raises(CB.SnapshotInvariantError):
+        CB.lookup(bad, p, [pd.Timestamp("2012-03-01")])
+
+
+def test_count_validation():
+    d = pd.DataFrame({"date": pd.to_datetime(["2011-01-03", "2011-01-03"]), "events": [0, 0], "trials": [1, 1]})
+    with pytest.raises(ValueError, match="duplicate"):
+        CB.build_rate_snapshots(d, "x", FIT_CFG)
+    d = pd.DataFrame({"date": pd.to_datetime(["2011-01-03"]), "events": [2], "trials": [1]})
+    with pytest.raises(ValueError, match="events <= trials"):
+        CB.build_rate_snapshots(d, "x", FIT_CFG)
+    with pytest.raises(ValueError):
+        CB.CalibrationConfig(min_sessions=250, min_obs=10, estimator="median")
+    with pytest.raises(ValueError):
+        CB.CalibrationConfig(min_sessions=-1, min_obs=10, estimator="mle")
+
+
+# ---------------------------------------------------------------- PIT coverage
+
+def test_active_window_drops_long_suspension(panel):
+    """Q07 is suspended 2012-12-03..2013-02-28: expected-but-missing for W sessions after its last observation,
+    then no longer expected until it returns (explicit, configurable assumption)."""
+    W = CAL_CFG.active_window_sessions
+    cal = PC.pit_calendar(panel, CAL_CFG, MT.PerTestAlpha(0.01)).set_index("date")
+    cal_q = PC.pit_calendar(panel[panel.symbol != "Q07"], CAL_CFG, MT.PerTestAlpha(0.01)).set_index("date")
+    q = panel[panel.symbol == "Q07"].date
+    last, back = q[q < "2012-12-03"].max(), q[q > "2013-02-28"].min()
+    s = cal.index
+    i_last, i_back = s.get_loc(last), s.get_loc(back)
+    d = cal.n_missing_asof - cal_q.n_missing_asof
+    assert (d.iloc[i_last + 1:i_last + 1 + W] == 1).all()
+    assert i_last + 1 + W < i_back and (d.iloc[i_last + 1 + W:i_back] == 0).all()
+    assert d.iloc[i_back] == 0 and cal.n_expected_asof.iloc[i_back] == cal_q.n_expected_asof.iloc[i_back] + 1
+
+
+def test_delisting_metadata_used_only_when_effective_and_public(panel):
+    with_md = PC.pit_calendar(panel, CAL_CFG, MT.PerTestAlpha(0.01), SM.delistings()).set_index("date")
+    no_md = PC.pit_calendar(panel, CAL_CFG, MT.PerTestAlpha(0.01)).set_index("date")
+    d = (no_md.n_missing_asof - with_md.n_missing_asof)
+    assert d.loc["2012-03-30"] == 0 and d.loc["2012-04-02"] == 1    # Q22: effective 04-02, public 03-15
+    assert d.loc["2014-09-05"] == 0 and d.loc["2014-09-10"] == 1    # Q23: effective 09-01 but public only 09-10
+    md = SM.delistings(); md.loc[0, "public_date"] = pd.NaT
+    with pytest.raises(ValueError, match="undated"):
+        PC.pit_calendar(panel, CAL_CFG, MT.PerTestAlpha(0.01), md)
+
+
+def test_coverage_counts_consistent(full):
+    cal = full["per_test_alpha"][0]
+    assert ((cal.n_missing_asof >= 0) & (cal.n_missing_asof <= cal.n_expected_asof)).all()
+    assert (cal.n_expected_asof >= cal.n_present).all()
+
+
+def test_duplicate_observations_rejected(panel):
+    with pytest.raises(ValueError, match="duplicate"):
+        PC.pit_calendar(pd.concat([panel.head(3), panel.head(1)]), CAL_CFG, MT.PerTestAlpha(0.01))
+
+
+def test_gaps_split_by_pit_flags(full):
+    cal, gaps, _, _ = full["fixed_family_bonferroni"]
+    assert (gaps.eff_gap == gaps.gap_sessions - gaps.gap_source_missing).all()
+    assert (gaps.gap_source_missing <= gaps.gap_sessions).all() and (gaps.gap_unassessed <= gaps.gap_sessions).all()
+    q = gaps[(gaps.symbol == "Q03") & (gaps.date > "2011-04-15")].iloc[0]
+    assert q.eff_gap > 40                                          # the suspension is an effective gap
+
+
+# ---------------------------------------------------------------- multiple-testing policy (no default)
+
+def test_policy_is_required():
+    for fn in (PC.pit_calendar, PC.pit_batch_days):
+        assert inspect.signature(fn).parameters["policy"].default is inspect.Parameter.empty
+    with pytest.raises(MT.PolicyRequired):
+        PC.pit_calendar(SM.make_panel().head(50), CAL_CFG, None)
+    with pytest.raises(MT.PolicyRequired):
+        PC.pit_batch_days(SM.make_panel().head(50), FIT_CFG, 0.01 / 250)
+
+
+@pytest.mark.parametrize("bad", [0, 1, -0.1, 1.5, True, "0.01", None])
+def test_policy_alpha_validated(bad):
+    with pytest.raises(MT.PolicyRequired):
+        MT.PerTestAlpha(bad)
+
+
+def test_policy_thresholds_and_claims():
+    k = np.arange(1, 6)
+    assert (MT.PerTestAlpha(0.05).thresholds(k) == 0.05).all()
+    f = MT.FixedFamilyBonferroni(0.05, 3)
+    assert np.allclose(f.thresholds(k), 0.05 / 3) and list(f.within_family(k)) == [1, 1, 1, 0, 0]
+    assert np.allclose(MT.SeenSoFarBonferroni(0.05).thresholds(k), 0.05 / k)
+    assert "NOT controlled" in MT.SeenSoFarBonferroni(0.05).fwer_claim
+    assert "no family-wise" in MT.PerTestAlpha(0.05).fwer_claim
+    with pytest.raises(MT.PolicyRequired):
+        MT.FixedFamilyBonferroni(0.05, 0)
+
+
+def test_policy_recorded_on_every_decision(full):
+    for name, (cal, _, batch, _) in full.items():
+        assert (cal.policy == name).all() and (batch.policy == name).all()
+    cal = full["fixed_family_bonferroni"][0]
+    a = cal[cal.test_status == PC.ASSESSED]
+    assert (a.test_index == np.arange(1, len(a) + 1)).all() and (a.within_declared_family == 1).all()
+
+
+# ---------------------------------------------------------------- detection sanity (synthetic episodes)
+
+def test_injected_episodes_detected(full):
+    cal, _, batch, _ = full["fixed_family_bonferroni"]
+    tiers = cal.set_index("date").missing_tier
+    assert all(tiers.loc[d] == "MASS" for d in SM.EVENTS["mass_missing_days"])
+    assert all(tiers.loc[d] == "PARTIAL" for d in SM.EVENTS["partial_missing_days"])
+    day = PC.batch_flag_by_date(batch).set_index("date").batch_ohlc_day
+    for d in SM.EVENTS["batch_high_lt_low_days"] + SM.EVENTS["batch_open_outside_days"]:
+        assert day.loc[d] is True or bool(day.loc[d])
+    assert day[day.index.year == 2010].isna().all()               # burn-in year: not assessed, not "clean"
+
+
+def test_ohlc_flags_match_legacy_definitions(panel):
+    new = PC.ohlc_error_flags(panel)
+    leg = panel.copy()
+    leg["adjusted_close"] = leg.close; leg["ct_abs"] = 0.0; leg["value_match"] = 0.0
+    leg["first_record"] = ~leg.symbol.eq(leg.symbol.shift()); leg["gap_sessions"] = 0
+    leg = LEGACY_ROWS.structural_flags(leg)
+    for c in ("is_traded",) + PC.OHLC_CHECKS:
+        assert (new[c].to_numpy() == leg[c].to_numpy()).all(), c
+
+
+# ---------------------------------------------------------------- static guarantees of the new PIT modules
+
+NEW_MODULES = ["hoseqa/pit_calendar.py", "hoseqa/pit_calibration.py", "hoseqa/pit_multiple_testing.py"]
+FORBIDDEN_CALLS = {"open", "read_csv", "read_pickle", "read_parquet", "read_sql", "read_json", "read_excel", "read_table",
+                   "connect", "load", "loads", "to_pickle", "to_csv", "to_parquet", "to_sql"}
+FORBIDDEN_IMPORTS = {"sqlite3", "pickle", "hoseqa.io", "hoseqa.pipeline", "hoseqa.calendar_qa", "hoseqa.rows",
+                     "hoseqa.bands", "hoseqa.adjustment", "hoseqa.universe", "hosefeat", "hosemeta", "hoseevents"}
+LEGACY_RELATIVE = {"io", "pipeline", "calendar_qa", "rows", "bands", "adjustment", "universe"}
+
+
+@pytest.mark.parametrize("path", NEW_MODULES)
+def test_new_modules_have_no_input_reads_or_legacy_full_sample_imports(path):
+    src = (ROOT / path).read_text()
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)
+            assert name not in FORBIDDEN_CALLS, f"{path}: call to {name}"
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                assert a.name not in FORBIDDEN_IMPORTS and not a.name.startswith(("hosemeta", "hosefeat", "hoseevents")), a.name
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert mod not in FORBIDDEN_IMPORTS, mod
+            if node.level:
+                assert mod not in LEGACY_RELATIVE and not {a.name for a in node.names} & LEGACY_RELATIVE, mod
+    assert "adjusted_close" not in src
+    assert "/home/" not in src and "outputs/" not in src
+
+
+LEGACY_SHA256 = {   # archival Phase 3A.1 sources (commit 68e74e3) must stay byte-identical
+    "hoseqa/calendar_qa.py": "04b94125f6d2d4e1f5b12f1dd3eaa13c8839310f0a9045bad232fe86d8b4dfba",
+    "hoseqa/rows.py": "01f282c83bf6aeb1ef516169c6f317477198398d1ca8cd8ff237d3bd71d1875d",
+    "hoseqa/pipeline.py": "650fd6f50e57c3b242962714f84a07dadc1b1dfc1bf893f1290cad210577d15b",
+    "hoseqa/bands.py": "d547691b0f15846835f9b9bb4188194ac07f0f48c5c961f56e2587ad815ddcae",
+    "hoseqa/adjustment.py": "24e367c98b0d428c71a13a384cd95d532a0a4828434a7aa786474a70abeabf25",
+    "hoseqa/universe.py": "b23efba5cc64f86b96047ac537021f939e792abe686378017f176a551138d0b7",
+    "hoseqa/io.py": "eab113ac75d9f442a079632aa37c6e4a072550ea099af9a6560826770cf5219a",
+}
+
+
+@pytest.mark.parametrize("path", sorted(LEGACY_SHA256))
+def test_legacy_qa_sources_unchanged(path):
+    assert hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == LEGACY_SHA256[path]

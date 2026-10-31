@@ -1,0 +1,27 @@
+# Source and synthetic tests only. No market data, no data directory, no secrets.
+# The four archival Phase 3A.1 tests that need excluded artefacts are reported as SKIPPED (tests/conftest.py).
+name: source-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run source and synthetic tests
+        env:
+          HOSE_DATA_DIR: ""          # no research data directory: guarded reads must fail closed
+        run: python -m pytest -q -rs -p no:cacheprovider tests/

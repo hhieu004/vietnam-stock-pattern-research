@@ -2,6 +2,68 @@
 
 All research findings, closed hypotheses (P2B, H2C-1, Phase 3B v1) and their results are unchanged. Original Phase 3A.1 sources are preserved in git history (commit `68e74e3`).
 
+## PR 2 — point-in-time calibration, calendar and batch-error detection (2026-10-31)
+
+Scope approved by the user after PR 1 was merged (`a0b7fa4`). It uses synthetic data only.
+
+This PR does **not** change:
+- corporate-action reconstruction, regulatory price limits, membership or industry metadata;
+- models, Phase 3B, closed hypotheses, or the holdout;
+- any use of CafeF `adjusted_close`.
+
+The new PIT functions are not yet wired into a pipeline, and end-to-end PIT validity is not claimed. The full description is in `docs/PIT_CALIBRATION.md`.
+
+### Added
+- `hoseqa/pit_calibration.py`: annual expanding-history calibration snapshots (schema `pit_qa_calibration_v1`).
+  - Each snapshot has `fit_start`, `fit_end`, `valid_from`, `valid_until`, `snapshot_id`, session/observation/event counts, and a `status` of `ok` or `insufficient_history`.
+  - The invariant `fit_end < valid_from` is enforced by `validate_snapshots` and `lookup`.
+  - `merge_snapshots` is append-only and raises `SnapshotConflict` if an earlier snapshot would be overwritten.
+  - Burn-in values are NaN and are never filled.
+- `hoseqa/pit_multiple_testing.py`: explicit threshold policies `PerTestAlpha`, `FixedFamilyBonferroni` and `SeenSoFarBonferroni`.
+  - Each policy has a documented error-rate claim; time-varying α/k is documented as **not** controlling family-wise error.
+  - **There is no default.** D4 (α/250) is not approved and not chosen.
+- `hoseqa/pit_calendar.py`:
+  - `pit_calendar`: PIT coverage with an explicit, configurable active window and optional dated delisting metadata (effective and public). It does not use any symbol's final observation. The source-missing test uses a past-only baseline, with an explicit not-assessed state instead of the full-sample fallback median.
+  - `attach_gaps_pit`.
+  - `ohlc_error_flags`, which uses the legacy definitions on raw OHLC only.
+  - `pit_batch_days`: the error rate comes from the prior-year snapshot only, so the evaluation day's errors are excluded, and n is the number of traded rows.
+  - `batch_flag_by_date`.
+- `tests/synthetic_market.py`: SYNTHETIC panel (2010–2014). It includes listings, silent exits, delistings with metadata, suspensions (one longer than the active window), sporadic absences, MASS and PARTIAL source-missing days, background and batch OHLC errors, and no-trade rows. It also provides `perturb_after`.
+- `tests/test_pit_calendar_calibration.py`: 95 tests over 14 cutoffs, covering:
+  - prefix invariance (all three policies) and future-perturbation invariance;
+  - snapshot dating, burn-in, append-only merge, invariant violations;
+  - policy requirement and claims;
+  - active-window and delisting semantics;
+  - detection sanity;
+  - static AST checks (no I/O, no legacy full-sample imports, no `adjusted_close`);
+  - SHA-256 of the unchanged legacy QA sources;
+  - sensitivity checks showing that legacy outputs depend on the future.
+- `.github/workflows/tests.yml`: minimal CI on push to main and on PRs. It runs `pytest -rs tests/` with read-only permissions, no data directory and no secrets. The four archival tests that need excluded artefacts are reported as skipped.
+- `docs/PIT_CALIBRATION.md`: calibration schema, definitions, open statistical decisions and limitations.
+
+### Changed
+- `config/research_ledger.json`: entry `P3A.1-R2` appended.
+
+### Unchanged (verified by SHA-256 test)
+`hoseqa/calendar_qa.py`, `rows.py`, `pipeline.py`, `bands.py`, `adjustment.py`, `universe.py`, `io.py`.
+
+### Mutation check (manual)
+A copy of the new modules was altered in six ways that each introduce future or full-sample dependence:
+- fit on all data;
+- fit including the current year;
+- whole-sample fallback median;
+- Bonferroni over file length;
+- last-observation span;
+- centred baseline.
+
+Every one is caught by the invariance tests, the targeted tests, or the snapshot invariants. The last-observation mutant was initially **not** caught; the long Q12 suspension scenario was then added to the generator.
+
+### Tests run
+```
+HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/
+```
+Result: **242 passed, 4 skipped**. That is 147 PR 1 tests plus 95 new ones; the 4 skipped tests are the archival tests that need excluded artefacts. Environment: Python 3.13.18, numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, pytest 9.2.0 (scratch venv).
+
 ## PR 1 — fail-closed input protection and data manifest (2026-10-31)
 
 Scope approved by the user after GPT-6 reviewed the Phase 3A.1 audit (`docs/PHASE3A1_PIT_QA_AUDIT_AND_PLAN.md`). Infrastructure only. This PR does not touch QA calibration, corporate-action reconstruction, membership logic, models, Phase 3B or the holdout. It uses synthetic data only.
