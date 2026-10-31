@@ -2,6 +2,74 @@
 
 All research findings, closed hypotheses (P2B, H2C-1, Phase 3B v1) and their results are unchanged. Original Phase 3A.1 sources are preserved in git history (commit `68e74e3`).
 
+## PR 4 — point-in-time corporate actions, forward adjustment and causal returns (2026-10-31)
+
+Scope approved by the user after PR 3 was merged (`aa54e12`). This PR uses synthetic data only (2015–2016 dates). It does not touch:
+- market data, historical databases or the holdout;
+- CafeF `adjusted_close` (including as a calibration target);
+- D4/A1 or PR 3 policies (E1/E2/P1 remain open);
+- models, Phase 3B or closed hypotheses;
+- any legacy algorithm (SHA-256 tests).
+
+It is not wired into any pipeline. Full description: `docs/CORPORATE_ACTIONS_PIT.md`.
+
+### Added
+- **`hoseqa/pit_corporate_actions.py`**: pure, explicitly parameterised functions with no I/O and no global inputs.
+  - Reference-price witness: `g = log(R_t / B_t)`, with an explicit `ref_basis` per row and an explicit session calendar.
+  - Nine as-of states and five categories: ordinary move, confirmed corporate action, discontinuity of unknown cause, unreliable reference, insufficient information. Structured reason codes.
+  - Dated evidence schema with `published_date` as the known date, evidence ranks and a required `min_evidence`. Duplicates are merged; contradictions fail closed.
+  - Separate per-row components: price continuity (`log_k`), split-adjusted (share count only) and cash-inclusive total return. Traded-to-traded span returns, no double counting.
+  - Forward-cumulative continuity levels with per-symbol segments.
+  - `classify_asof` (decision-time series or cutoff vintage), `build_pit_series`, a per-cutoff bitemporal `event_table_asof` (interface for the integration PR) and a retrospective `final_classification` (`final_*`, `final_known_date`), which is rejected by every as-of entry point.
+  - Rejection of CafeF `adjusted_close` and derived columns (`CafefAdjustmentRejected`).
+  - Required parameters, with no defaults: `ref_tolerance_abs`, `price_unit_vnd`, `min_evidence`, `unexplained_gap_policy`.
+- **`tests/synthetic_corporate_actions.py`**: synthetic reference/close generator with injected cash, stock, bonus, split, reverse-split, rights and mixed events; no-trade days, gaps, venue transfer and a genuine jump; plus synthetic evidence and a future-perturbation helper.
+- **`tests/test_pit_corporate_actions.py`** (89 tests) covers:
+  - cash dividend reference reset vs cash-inclusive return;
+  - splits, reverse splits, stock dividends and bonus issues;
+  - rights and mixed events, where total return stays UNKNOWN;
+  - zero-volume ex-dates; missing sessions, suspensions and resumptions; stale bases;
+  - large genuine jumps; erroneous, missing, negative and uninformative references;
+  - evidence mismatch and evidence without a discontinuity;
+  - first observation, venue transfer, delisting/relisting and first trading day;
+  - average-price convention;
+  - duplicate, contradictory, late, weak and undated evidence, plus evidence validation;
+  - closely spaced events and multiple events on one date;
+  - composition and round trip; forward-only levels;
+  - prefix invariance (10 cutoffs × 2 policies);
+  - future OHLCV and metadata perturbation (9 cutoffs × 2 policies);
+  - later verification cannot change decision-time outputs;
+  - no silent fills; final view never feeding as-of outputs; CafeF rejection;
+  - static checks (no I/O, no legacy imports, no `adjusted_close` access); required parameters;
+  - event-table schema;
+  - SHA-256 pins for `hoseqa/adjustment.py`, `pipeline.py`, `io.py`, `rows.py`, `hosefeat/obs.py`, `hoseevents/panel.py`, and the PR 2/3 modules.
+- **`docs/CORPORATE_ACTIONS_PIT.md`**: mathematics, schema, reconstructability table, open decisions C1–C7 and limitations.
+- **`config/research_ledger.json`**: entry `P3A.1-R4`.
+
+### Bug found while building
+Segment IDs for levels were numbered across all symbols, so a later row of one symbol changed another symbol's segment ID. The prefix-invariance test caught this. Segments are now numbered within the symbol.
+
+### Mutation check (manual, scratch copy with the full source tree)
+Every mutant was caught. Counts are failing tests out of 89:
+
+| Mutant | Failing tests |
+|---|---|
+| M1 future-fitted factor (uses the next close) | 21 |
+| M2 backward accumulation | 34 |
+| M3 post-event median (legacy-style robust step) | 23 |
+| M4 evidence backdated (visibility by ex-date instead of publication date) | 23 |
+| M5 unknown factor silently filled with 0 | 3 |
+| M6 every discontinuity treated as a corporate action | 6 |
+| M7 `adjusted_close` rejection disabled | 1 |
+| M8 factor double-counted on the next row | 3 |
+| M9 close used instead of the reference | 7 |
+| M10 session contiguity ignored | 3 |
+
+M1–M3 are caught by the prefix-invariance and future-perturbation tests, among others. M4 is caught by the late-evidence, later-verification and future-metadata tests.
+
+### Tests run
+`HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/` → **466 passed, 4 skipped** (377 earlier + 89 new). Environment: Python 3.13.18, pandas 3.1.0, numpy 2.5.4, scipy 1.18.1.
+
 ## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
 
 Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:

@@ -52,7 +52,14 @@
    "findings": ["contemporaneous secondary sources date the January 2013 band change to the 2013-01-15 session; legacy 2013-01-16 was a fitted change point", "HNX +/-10% continuation after 2013-01-15 and all special-session rules lack dated confirmation"],
    "open_decisions": ["E1 minimum evidence", "E2 public-at-effective assumption", "P1 later-source confirmation", "T1 tick tolerance form", "S1 special sessions", "U1 use of unverified continuation"],
    "not_changed": ["legacy Phase 0/3A.1 algorithms and hard-coded breakpoints (byte-identical)", "corporate actions", "membership", "D4/A1", "closed hypotheses"],
-   "tests": "no hypothesis test; synthetic tests only (tests/test_pit_price_limits.py)"}
+   "tests": "no hypothesis test; synthetic tests only (tests/test_pit_price_limits.py)"},
+  {"id": "P3A.1-R4", "date": "2026-10-31", "kind": "infrastructure remediation (PR 4, approved by the user after PR 3 merge)",
+   "data": "synthetic only (2015-2016 dates); no market data, no CafeF adjusted_close, no corporate-action documents",
+   "decisions": ["exchange reference price as the primary corporate-action witness; CafeF adjusted_close rejected in the PIT path", "forward-cumulative continuity levels; factors never revise earlier levels", "price continuity, split-adjusted and cash-inclusive total return kept separate; total return only where identified", "dated evidence visible only from its own publication date; bitemporal per-cutoff event table; final view retrospective only", "UNKNOWN as NaN with reason codes; no silent 0/1.0 fills"],
+   "findings": ["without a dated corporate-action calendar the event TYPE and total return are not identifiable from reference prices; only a reference-implied continuity convention is available (open decision C1)"],
+   "open_decisions": ["C1 unexplained reference discontinuity policy", "C2 reference tolerance", "C3 dated per-venue reference convention", "C4 combined-event formulas", "C5 total-return conventions", "C6 corporate-action evidence source", "C7 evidence-only factors across gaps", "E1 minimum evidence"],
+   "not_changed": ["legacy hoseqa/adjustment.py and the hosefeat/obs.py global adj_events dependency (byte-identical)", "PR 2/3 modules", "membership", "D4/A1", "closed hypotheses"],
+   "tests": "no hypothesis test; synthetic tests only (tests/test_pit_corporate_actions.py)"}
  ],
  "multiple_testing_ledger": {
   "primary_tests_failed": ["P2B q10 leader", "P2D H2C-1"],
