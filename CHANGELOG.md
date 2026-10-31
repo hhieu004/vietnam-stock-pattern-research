@@ -112,7 +112,7 @@ Every one is caught by the invariance tests, the targeted tests, or the snapshot
 ```
 HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/
 ```
-Result at e2ecca1: **242 passed, 4 skipped** (147 PR 1 + 95 new). After the first review corrections: **262 passed, 4 skipped** (147 + 115). After the second: **268 passed, 4 skipped** (147 + 121). In both runs the 4 skipped tests are the archival tests that need excluded artefacts. Environment: Python 3.13.18, numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, pytest 9.2.0 (scratch venv).
+Result at e2ecca1: **242 passed, 4 skipped** (147 PR 1 + 95 new). After the first review corrections: **262 passed, 4 skipped** (147 + 115). After the second: **268 passed, 4 skipped** (147 + 121). In every run the 4 skipped tests are the archival tests that need excluded artefacts. Environment: Python 3.13.18, numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, pytest 9.2.0 (scratch venv).
 
 ## PR 1 — fail-closed input protection and data manifest (2026-10-31)
 
