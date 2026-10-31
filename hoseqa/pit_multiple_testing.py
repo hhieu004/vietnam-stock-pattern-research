@@ -28,12 +28,18 @@ Policies offered (none is a default):
 
 Every decision carries a flag_scope: not_assessed | not_flagged | flagged_within_declared_family |
 flagged_outside_declared_family | flagged_no_family_claim.
+
+Diagnostic vs actionable: raw test outcomes are exposed only under `diag_*` names (diagnostic signals). The
+actionable value (`action_*`, see actionable()) is True/False only inside a declared FixedFamilyBonferroni family
+and <NA> otherwise (outside the family, no family claim, or not assessed), so summaries built from it cannot
+present outside-family evidence as an in-family QA decision.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
+import pandas as pd
 
 
 class PolicyRequired(ValueError):
@@ -145,3 +151,29 @@ def flag_scope(policy, assessed: np.ndarray, flagged: np.ndarray, within: np.nda
     else:
         hit = np.full(len(assessed), SCOPES[4])
     return np.where(~assessed, SCOPES[0], np.where(fl, hit, SCOPES[1]))
+
+
+ACTION_SCOPES = ("in_declared_family", "outside_declared_family", "no_family_claim", "not_assessed")
+
+
+def action_scope(policy, assessed: np.ndarray, within: np.ndarray) -> np.ndarray:
+    """Whether a decision falls inside a pre-specified inferential family (FixedFamilyBonferroni only)."""
+    assessed = np.asarray(assessed, bool)
+    if isinstance(policy, FixedFamilyBonferroni):
+        sc = np.where(np.asarray(within) == 1, ACTION_SCOPES[0], ACTION_SCOPES[1])
+    else:
+        sc = np.full(len(assessed), ACTION_SCOPES[2])
+    return np.where(assessed, sc, ACTION_SCOPES[3])
+
+
+def actionable(policy, assessed: np.ndarray, flagged: np.ndarray, within: np.ndarray):
+    """Actionable decision (nullable boolean) and its action_scope.
+
+    True / False only for assessed tests INSIDE a declared FixedFamilyBonferroni family; <NA> for tests outside the
+    family, under a policy without a family claim, or not assessed. Raw (diagnostic) flags are kept separately by
+    the callers; only this value may be used as a QA action, and even then its error-rate meaning is nominal and
+    D4 remains open."""
+    sc = action_scope(policy, assessed, within)
+    a = pd.array(np.asarray(flagged, bool) & np.asarray(assessed, bool), dtype="boolean")
+    a[sc != ACTION_SCOPES[0]] = pd.NA
+    return a, sc

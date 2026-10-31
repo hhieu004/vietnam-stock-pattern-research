@@ -92,23 +92,31 @@ Sessions are the distinct observed dates, as in the legacy code. W = `active_win
 
 - `baseline(i)` is the median of `n_missing_asof` over the previous `baseline_window_sessions` sessions. It is computed only if at least `baseline_min_sessions` such sessions exist; otherwise the session is **not assessed**. There is no full-sample fallback (the legacy code filled with the whole-file median).
 - p = P(Poisson(baseline + 0.5) ≥ n_missing). The session is flagged if p < threshold and n_missing > baseline + 0.5 (the legacy formula).
-- `missing_tier` is one of `MASS` (missing share ≥ `mass_missing_share`), `PARTIAL`, `""` (not flagged) or `NOT_ASSESSED`.
+- **Diagnostic outputs** report the raw test outcome, whatever its inferential scope:
+  - `diag_flag_source_missing`;
+  - `diag_missing_tier`: `MASS` (missing share ≥ `mass_missing_share`), `PARTIAL`, `""` or `NOT_ASSESSED`.
+- **Actionable outputs**, the only ones a QA action may use (see §5):
+  - `action_source_missing` (nullable boolean);
+  - `action_missing_tier`: `MASS`, `PARTIAL`, `""`, `NOT_IN_SCOPE` or `NOT_ASSESSED`.
+- There are no unqualified `flag_source_missing` or `missing_tier` columns.
 
 ### Gaps (`attach_gaps_pit`)
 
-Each gap is split into:
-- `gap_source_missing`: sessions flagged as source-missing;
-- `gap_unassessed`: sessions whose flag is `<NA>`, because they were not assessed (calibration burn-in).
+Gaps use the **actionable** flag only. Each gap is split into:
+- `gap_source_missing`: in-family sessions decided as source-missing;
+- `gap_unresolved_sessions`: sessions whose `action_source_missing` is `<NA>`. A session is in this state if it was not assessed (burn-in), falls outside the declared family, or is tested under a policy with no family claim.
+
+An outside-family diagnostic flag therefore leaves the gap **unresolved**; it never resolves it as source-missing. This is tested.
 
 The outputs fail closed. There is deliberately **no plain `eff_gap` column**:
 
 | Column | Meaning |
 |---|---|
-| `gap_status` | `no_gap`, `resolved` (every skipped session assessed) or `unresolved` (at least one skipped session not assessed) |
+| `gap_status` | `no_gap`; `resolved` (every skipped session has an actionable status); or `unresolved` (at least one does not) |
 | `eff_gap_asof` | Nullable Int64. Equals `gap_sessions − gap_source_missing` when resolved; **`<NA>` when unresolved**. |
-| `eff_gap_min`, `eff_gap_max` | Bounds: unassessed sessions counted as source-missing (min) or as effective (max) |
+| `eff_gap_min`, `eff_gap_max` | Bounds: unresolved sessions counted as source-missing (min) or as effective (max) |
 | `eff_gap_positive_asof` | Nullable boolean: True if `eff_gap_min > 0`, False if `eff_gap_max == 0`, otherwise `<NA>` |
-| `on_source_missing_day` | Nullable boolean: `<NA>` when the observation's own session was not assessed |
+| `on_source_missing_day` | Nullable boolean (actionable): `<NA>` when the observation's own session has no actionable status |
 
 Consumers that need a confirmed effective gap must call `require_resolved_gaps()`, which raises `UnresolvedGapError`, or handle `<NA>` explicitly. Coercing the nullable columns to plain int or bool raises, which is tested. An unassessed session is never silently counted as a confirmed effective absence, nor as a source-missing one. (Fixed after GPT-6 review: the first version had `eff_gap = gap_sessions − gap_source_missing`, which counted unassessed sessions as effective.)
 
@@ -124,10 +132,14 @@ Consumers that need a confirmed effective gap must call `require_resolved_gaps()
 1. p0 is past-only. The legacy code used the whole-file pooled rate.
 2. n counts traded rows. The legacy code used all rows of the day as n, while counting errors on traded rows only.
 
-`batch_flag_by_date` gives one value per session:
-- True if any check is flagged;
-- `<NA>` if no check is flagged and at least one check is not assessed;
-- otherwise False.
+Per test, `diag_flagged` holds the raw outcome (diagnostic only). The actionable value is `action_flagged`, together with `action_scope`.
+
+`batch_flag_by_date` gives one row per session:
+- `diag_batch_ohlc_day` (diagnostic): True if any check's raw test flagged, in any scope. `<NA>` if none flagged and some check was not assessed. Otherwise False.
+- `action_batch_ohlc_day` (actionable): True if any check is an **in-family** flag. False only if every check is in-family and none is flagged. Otherwise `<NA>`: some check is outside the declared family, under a policy with no family claim, or not assessed.
+- `n_flags_outside_declared_family`: a diagnostic count.
+
+There is no unqualified `batch_ohlc_day` column. (This was fixed after the second GPT-6 review. Previously `batch_flag_by_date` and `missing_tier` turned outside-family flags into unqualified action-like summaries.)
 
 ## 5. Multiple-testing policies (`pit_multiple_testing`)
 
@@ -137,7 +149,13 @@ Tests are numbered 1, 2, … in time order:
 - calendar: one test per assessed session;
 - batch: one test per assessed session × check, in a fixed check order.
 
-Every decision row records `policy`, `test_index`, `threshold`, `within_declared_family` and `flag_scope`. `flag_scope` takes one of these values:
+**Diagnostic vs actionable.** Raw test outcomes appear only under `diag_*` names, as diagnostic signals. Actionable values (`action_*`) are produced by `pit_multiple_testing.actionable()`:
+- **True or False** only for assessed tests **inside a declared `FixedFamilyBonferroni` family** (`action_scope = in_declared_family`);
+- **`<NA>`** otherwise: `outside_declared_family`, `no_family_claim` (`PerTestAlpha` or `SeenSoFarBonferroni`), or `not_assessed`.
+
+Under a policy with no family claim, nothing is actionable; the diagnostics remain visible. Even in-family actions carry only nominal error-rate meaning, and D4 is open.
+
+Every decision row records `policy`, `test_index`, `threshold`, `within_declared_family`, `flag_scope` and `action_scope`. `flag_scope` takes one of these values:
 - `not_assessed`;
 - `not_flagged`;
 - `flagged_within_declared_family`;
@@ -170,7 +188,8 @@ Calendar and batch tests are separate families. The four batch checks on one ses
 | B1 | Rate estimator `mle` or `jeffreys` | [jeffreys] | |
 | B2 | Exclude previously flagged batch days from the p0 fit window? | no | Errors on batch days inflate p0 and reduce power |
 | M1 | Source of dated delisting metadata | none yet | Synthetic only |
-| U1 | How later stages treat not-assessed sessions and unresolved gaps | `<NA>` and `gap_status = unresolved` exposed; `require_resolved_gaps()` fails closed | To be decided in PR 3–5 |
+| U1 | How later stages treat unassessed, out-of-scope and unresolved states | `<NA>`, `NOT_IN_SCOPE` and `gap_status = unresolved` exposed; `require_resolved_gaps()` fails closed | To be decided in PR 3–5 |
+| A1 | Whether actionable decisions require `FixedFamilyBonferroni` (current design) or another approved scope rule | `FixedFamilyBonferroni` only | Depends on D4 |
 | R1 | Re-entry rule after a known delisting (resumes coverage only; no membership inference) | as described in §3 | Membership is decided in PR 6 |
 | V1 | Validity of the p-values (Poisson/binomial nulls with estimated parameters, dependence) | not established | Any FWER statement is nominal/conditional |
 
@@ -195,6 +214,7 @@ Calendar and batch tests are separate families. The four batch checks on one ses
 - **Burn-in:** it is explicit and never filled. A setting that is too strict leaves everything unassessed.
 - **Snapshot integrity:** append-only merge, conflict on tampering or recomputation, and validation errors.
 - **Policies:** a policy is required, and thresholds and claims are correct.
+- **Scope-aware summaries:** with a Bonferroni family exhausted before every injected episode, outside-family hits remain diagnostic. They are never returned as actionable QA flags, tiers or gap resolutions.
 - **Coverage:** the active-window and delisting-metadata semantics.
 - **Sanity:** the injected episodes are detected.
 - **Static and legacy checks:** the static AST checks above, and unchanged SHA-256 of the legacy sources.

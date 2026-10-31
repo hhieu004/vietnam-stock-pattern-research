@@ -31,6 +31,13 @@ Source-missing test per session (legacy formula, past-only inputs):
   p = P(Poisson(baseline + 0.5) >= n_missing); flagged if p < threshold and n_missing > baseline + 0.5.
   threshold from an explicit multiple-testing policy (hoseqa.pit_multiple_testing); tests numbered in time order.
 
+Diagnostic vs actionable outputs (both tests): the raw outcome is exposed only as diag_* columns
+(diag_flag_source_missing, diag_missing_tier; diag_flagged; diag_batch_ohlc_day). QA actions may use only the
+action_* columns (action_source_missing, action_missing_tier; action_flagged; action_batch_ohlc_day), which are
+True/False only for tests inside a declared FixedFamilyBonferroni family and <NA> / NOT_IN_SCOPE / NOT_ASSESSED
+otherwise. There are deliberately no unqualified flag_source_missing, missing_tier or batch_ohlc_day columns.
+Gaps (attach_gaps_pit) use the actionable flag, so an outside-family session leaves the gap unresolved.
+
 Batch-OHLC test per session and check (f_high_lt_low, f_close_outside_hl, f_open_outside_hl, f_nonpositive_ohl):
   k = rows failing the check among traded rows (volume_match > 0); n = traded rows that session.
   p0 = annual calibration snapshot of the error rate (hoseqa.pit_calibration): traded rows of sessions dated
@@ -47,7 +54,7 @@ import pandas as pd
 from scipy.stats import binom, poisson
 
 from .pit_calibration import STATUS_OK, CalibrationConfig, build_rate_snapshots, lookup, normalize_snapshots
-from .pit_multiple_testing import flag_scope, require_policy
+from .pit_multiple_testing import ACTION_SCOPES, actionable, flag_scope, require_policy
 
 EPS = 1e-7
 OHLC_CHECKS = ("f_high_lt_low", "f_close_outside_hl", "f_open_outside_hl", "f_nonpositive_ohl")
@@ -172,11 +179,20 @@ def pit_calendar(obs: pd.DataFrame, cfg: CalendarConfig, policy, delistings: pd.
     cal["within_declared_family"] = wf
     flag = pd.array(np.where(assessed, (pv < thr) & (n_missing > lam), False), dtype="boolean")
     flag[~assessed] = pd.NA
-    cal["flag_source_missing"] = flag
-    cal["flag_scope"] = flag_scope(policy, assessed, flag.fillna(False).to_numpy(bool), wf)
+    fb = flag.fillna(False).to_numpy(bool)
     mass = cal.missing_share.to_numpy() >= cfg.mass_missing_share
-    f = cal.flag_source_missing.fillna(False).to_numpy(bool)
-    cal["missing_tier"] = np.where(~assessed, "NOT_ASSESSED", np.where(~f, "", np.where(mass, "MASS", "PARTIAL")))
+    tier = np.where(mass, "MASS", "PARTIAL")
+    # diagnostic: raw test outcome, whatever its inferential scope (never a QA action by itself)
+    cal["diag_flag_source_missing"] = flag
+    cal["diag_missing_tier"] = np.where(~assessed, "NOT_ASSESSED", np.where(~fb, "", tier))
+    cal["flag_scope"] = flag_scope(policy, assessed, fb, wf)
+    # actionable: only inside a declared family; <NA> / NOT_IN_SCOPE otherwise
+    act, sc = actionable(policy, assessed, fb, wf)
+    cal["action_scope"] = sc
+    cal["action_source_missing"] = act
+    ab = act.fillna(False).to_numpy(bool)
+    cal["action_missing_tier"] = np.where(~assessed, "NOT_ASSESSED", np.where(sc != ACTION_SCOPES[0], "NOT_IN_SCOPE",
+                                                                              np.where(ab, tier, "")))
     cal["policy"] = policy.name
     return cal
 
@@ -186,15 +202,19 @@ GAP_NONE, GAP_RESOLVED, GAP_UNRESOLVED = "no_gap", "resolved", "unresolved"
 
 def attach_gaps_pit(obs: pd.DataFrame, cal: pd.DataFrame) -> pd.DataFrame:
     """Gap to the previous record of the same symbol, split by the PIT calendar into source-missing sessions,
-    sessions that could not be assessed (flag <NA>), and effective sessions (absent on days assessed as normal).
+    sessions without an actionable status (action_source_missing <NA>: not assessed, outside the declared family,
+    or no family claim), and effective sessions (absent on in-family sessions assessed as normal).
 
     Fail-closed outputs (there is deliberately NO plain `eff_gap` column):
-      gap_status            'no_gap' | 'resolved' (every skipped session assessed) | 'unresolved' (>= 1 not assessed)
+      gap_unresolved_sessions  skipped sessions whose actionable status is <NA>
+      gap_status            'no_gap' | 'resolved' (every skipped session actionable) | 'unresolved' (>= 1 is not)
       eff_gap_asof          nullable Int64: gap_sessions - gap_source_missing when resolved; <NA> when unresolved
-      eff_gap_min / _max    bounds: unassessed sessions counted as source-missing (min) or as effective (max)
+                            (gap_source_missing counts in-family actionable source-missing sessions only)
+      eff_gap_min / _max    bounds: unresolved sessions counted as source-missing (min) or as effective (max)
       eff_gap_positive_asof nullable boolean: True if eff_gap_min > 0, False if eff_gap_max == 0, else <NA>
-      on_source_missing_day nullable boolean: <NA> when the observation's own session was not assessed
-    Unassessed sessions are never silently treated as confirmed effective (or as source-missing) sessions;
+      on_source_missing_day nullable boolean (actionable): <NA> when the own session has no actionable status
+    Sessions without an actionable status are never silently treated as confirmed effective (or as
+    source-missing) sessions;
     consumers that need a decision must call require_resolved_gaps() or handle <NA> explicitly.
     Returns a copy of obs sorted by (symbol, date) with the gap columns added."""
     o = obs.copy()
@@ -204,7 +224,7 @@ def attach_gaps_pit(obs: pd.DataFrame, cal: pd.DataFrame) -> pd.DataFrame:
     di = np.searchsorted(cdates, o["date"].to_numpy())
     if (di >= len(cdates)).any() or (cdates[np.minimum(di, len(cdates) - 1)] != o["date"].to_numpy()).any():
         raise ValueError("calendar does not contain every observation date")
-    fl = cal["flag_source_missing"].astype("boolean")
+    fl = cal["action_source_missing"].astype("boolean")          # actionable flag only; <NA> = unresolved
     flagged = fl.fillna(False).to_numpy(bool).astype(np.int64)
     unassessed = fl.isna().to_numpy().astype(np.int64)
     cf, cu = np.r_[0, np.cumsum(flagged)], np.r_[0, np.cumsum(unassessed)]
@@ -217,7 +237,7 @@ def attach_gaps_pit(obs: pd.DataFrame, cal: pd.DataFrame) -> pd.DataFrame:
     src = np.where(new, 0, cf[di] - cf[lo])
     una = np.where(new, 0, cu[di] - cu[lo])
     o["first_record"] = new
-    o["gap_sessions"], o["gap_source_missing"], o["gap_unassessed"] = gap, src, una
+    o["gap_sessions"], o["gap_source_missing"], o["gap_unresolved_sessions"] = gap, src, una
     o["gap_status"] = np.where(gap == 0, GAP_NONE, np.where(una > 0, GAP_UNRESOLVED, GAP_RESOLVED))
     e = pd.array(gap - src, dtype="Int64")
     e[una > 0] = pd.NA
@@ -233,15 +253,15 @@ def attach_gaps_pit(obs: pd.DataFrame, cal: pd.DataFrame) -> pd.DataFrame:
 
 
 class UnresolvedGapError(ValueError):
-    """A gap contains sessions whose source-missing status could not be assessed."""
+    """A gap contains sessions without an actionable source-missing status."""
 
 
 def require_resolved_gaps(gaps: pd.DataFrame) -> pd.DataFrame:
     """Fail-closed accessor for consumers that need confirmed effective gaps: raises if any row is unresolved."""
     bad = gaps["gap_status"] == GAP_UNRESOLVED
     if bad.any():
-        raise UnresolvedGapError(f"{int(bad.sum())} gaps include sessions not assessed (calibration burn-in); "
-                                 "their effective length is unknown")
+        raise UnresolvedGapError(f"{int(bad.sum())} gaps include sessions without an actionable source-missing status "
+                                 "(not assessed, or outside the declared family); their effective length is unknown")
     return gaps
 
 
@@ -298,19 +318,35 @@ def pit_batch_days(rows: pd.DataFrame, cal_cfg: CalibrationConfig, policy) -> tu
     t["pvalue"], t["threshold"], t["within_declared_family"] = pv, thr, wf
     flag = pd.array(np.where(assessed, (ev > 0) & (pv < thr), False), dtype="boolean")
     flag[~assessed] = pd.NA
-    t["flagged"] = flag
-    t["flag_scope"] = flag_scope(policy, assessed, flag.fillna(False).to_numpy(bool), wf)
+    fb = flag.fillna(False).to_numpy(bool)
+    t["diag_flagged"] = flag                                    # diagnostic only
+    t["flag_scope"] = flag_scope(policy, assessed, fb, wf)
+    act, sc = actionable(policy, assessed, fb, wf)
+    t["action_scope"], t["action_flagged"] = sc, act
     t["policy"] = policy.name
     t = t.rename(columns={"events": "n_errors", "trials": "n_traded"}).drop(columns="check_order")
     return t, snaps
 
 
 def batch_flag_by_date(batch: pd.DataFrame) -> pd.DataFrame:
-    """Session-level summary: batch_ohlc_day True if any check flagged; <NA> if no check flagged and at least
-    one check could not be assessed; False otherwise."""
+    """Session-level summary of the batch-OHLC tests, with diagnostic and actionable values kept apart.
+
+      diag_batch_ohlc_day    diagnostic: True if any check's raw test flagged (any scope); <NA> if none flagged
+                             and some check was not assessed; else False. Not a QA action.
+      action_batch_ohlc_day  actionable: True if any check is an in-family flag (action_flagged True); False only
+                             if all checks are in-family and none flagged; <NA> otherwise (any check outside the
+                             declared family, under a policy without a family claim, or not assessed).
+      n_flags_outside_declared_family  diagnostic count of raw flags outside the declared family.
+    There is deliberately no unqualified `batch_ohlc_day` column."""
     g = batch.groupby("date")
-    any_flag = g.flagged.apply(lambda x: bool(x.fillna(False).any()))
-    any_na = g.flagged.apply(lambda x: bool(x.isna().any()))
-    v = pd.array(any_flag.to_numpy(), dtype="boolean")
-    v[(~any_flag.to_numpy()) & any_na.to_numpy()] = pd.NA
-    return pd.DataFrame({"date": any_flag.index, "batch_ohlc_day": v})
+    d_any = g.diag_flagged.apply(lambda x: bool(x.fillna(False).any()))
+    d_na = g.diag_flagged.apply(lambda x: bool(x.isna().any()))
+    a_any = g.action_flagged.apply(lambda x: bool(x.fillna(False).any()))
+    a_na = g.action_flagged.apply(lambda x: bool(x.isna().any()))
+    n_out = g.flag_scope.apply(lambda x: int((x == "flagged_outside_declared_family").sum()))
+    dv = pd.array(d_any.to_numpy(), dtype="boolean")
+    dv[(~d_any.to_numpy()) & d_na.to_numpy()] = pd.NA
+    av = pd.array(a_any.to_numpy(), dtype="boolean")
+    av[(~a_any.to_numpy()) & a_na.to_numpy()] = pd.NA
+    return pd.DataFrame({"date": d_any.index, "diag_batch_ohlc_day": dv, "action_batch_ohlc_day": av,
+                         "n_flags_outside_declared_family": n_out.to_numpy()})

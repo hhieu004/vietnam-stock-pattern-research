@@ -21,6 +21,7 @@ CAL_CFG = PC.CalendarConfig(active_window_sessions=63, baseline_window_sessions=
                             mass_missing_share=0.5)
 FIT_CFG = CB.CalibrationConfig(min_sessions=250, min_obs=1000, estimator="jeffreys")
 POLICIES = [MT.PerTestAlpha(0.01), MT.FixedFamilyBonferroni(0.01, 1500), MT.SeenSoFarBonferroni(0.01)]
+IN_FAMILY = MT.FixedFamilyBonferroni(0.01, 100_000)   # test setting: every test inside the declared family
 
 # >= 5 cutoffs: burn-in, year boundaries, source-missing days, suspensions, batch-error episodes, delisting metadata
 CUTOFFS = {
@@ -164,11 +165,11 @@ def test_burn_in_is_explicit_and_never_filled(full):
     assert (first.status == CB.STATUS_INSUFFICIENT).all() and first.value.isna().all() and first.fit_end.isna().all()
     assert (snaps[snaps.valid_from >= "2011-01-01"].status == CB.STATUS_OK).all()
     b10 = batch[batch.date.dt.year == 2010]
-    assert (b10.test_status == PC.NOT_ASSESSED).all() and b10.flagged.isna().all() and b10.p0.isna().all()
+    assert (b10.test_status == PC.NOT_ASSESSED).all() and b10.diag_flagged.isna().all() and b10.action_flagged.isna().all() and b10.p0.isna().all()
     assert b10.pvalue.isna().all() and b10.threshold.isna().all() and (b10.test_index == 0).all()
     head = cal.iloc[:CAL_CFG.baseline_min_sessions]
-    assert (head.test_status == PC.NOT_ASSESSED).all() and head.flag_source_missing.isna().all()
-    assert head.missing_baseline.isna().all() and (head.missing_tier == "NOT_ASSESSED").all()
+    assert (head.test_status == PC.NOT_ASSESSED).all() and head.diag_flag_source_missing.isna().all() and head.action_source_missing.isna().all()
+    assert head.missing_baseline.isna().all() and (head.diag_missing_tier == "NOT_ASSESSED").all() and (head.action_missing_tier == "NOT_ASSESSED").all()
     assert (cal.iloc[CAL_CFG.baseline_min_sessions:].test_status == PC.ASSESSED).all()
 
 
@@ -176,7 +177,7 @@ def test_insufficient_history_when_thresholds_not_met(panel):
     strict = CB.CalibrationConfig(min_sessions=10_000, min_obs=1, estimator="mle")
     batch, snaps = PC.pit_batch_days(panel, strict, MT.PerTestAlpha(0.01))
     assert (snaps.status == CB.STATUS_INSUFFICIENT).all() and snaps.value.isna().all()
-    assert batch.flagged.isna().all() and (batch.test_status == PC.NOT_ASSESSED).all()
+    assert batch.diag_flagged.isna().all() and batch.action_flagged.isna().all() and (batch.test_status == PC.NOT_ASSESSED).all()
 
 
 def test_trailing_window_option(panel):
@@ -295,8 +296,8 @@ def test_gaps_split_by_pit_flags(full):
     cal, gaps, _, _ = full["fixed_family_bonferroni"]
     assert "eff_gap" not in gaps.columns                            # no plain scalar that could hide unknowns
     res = gaps[gaps.gap_status == PC.GAP_RESOLVED]
-    assert (res.eff_gap_asof == res.gap_sessions - res.gap_source_missing).all() and (res.gap_unassessed == 0).all()
-    assert (gaps.gap_source_missing <= gaps.gap_sessions).all() and (gaps.gap_unassessed <= gaps.gap_sessions).all()
+    assert (res.eff_gap_asof == res.gap_sessions - res.gap_source_missing).all() and (res.gap_unresolved_sessions == 0).all()
+    assert (gaps.gap_source_missing <= gaps.gap_sessions).all() and (gaps.gap_unresolved_sessions <= gaps.gap_sessions).all()
     assert (gaps.eff_gap_min <= gaps.eff_gap_max).all()
     q = gaps[(gaps.symbol == "Q03") & (gaps.date > "2011-04-15")].iloc[0]
     assert q.gap_status == PC.GAP_RESOLVED and q.eff_gap_asof > 40 and q.eff_gap_positive_asof is True or \
@@ -316,12 +317,12 @@ def _burn_in_gap_panel():
 
 def test_burn_in_gap_is_unresolved_and_fails_closed():
     obs, s = _burn_in_gap_panel()
-    cal = PC.pit_calendar(obs, CAL_CFG, MT.PerTestAlpha(0.01))
-    assert cal.flag_source_missing.iloc[:5].isna().all()
+    cal = PC.pit_calendar(obs, CAL_CFG, IN_FAMILY)
+    assert cal.diag_flag_source_missing.iloc[:5].isna().all() and cal.action_source_missing.iloc[:5].isna().all()
     gaps = PC.attach_gaps_pit(obs, cal)
     g = gaps[gaps.symbol == "G"].set_index("date")
     early, late = g.loc[s[4]], g.loc[s[23]]
-    assert early.gap_sessions == 3 and early.gap_unassessed == 3 and early.gap_status == PC.GAP_UNRESOLVED
+    assert early.gap_sessions == 3 and early.gap_unresolved_sessions == 3 and early.gap_status == PC.GAP_UNRESOLVED
     assert pd.isna(early.eff_gap_asof) and pd.isna(early.eff_gap_positive_asof)
     assert (early.eff_gap_min, early.eff_gap_max) == (0, 3)
     assert late.gap_status == PC.GAP_RESOLVED and late.eff_gap_asof == 3 and bool(late.eff_gap_positive_asof)
@@ -338,9 +339,9 @@ def test_burn_in_gap_is_unresolved_and_fails_closed():
 def test_partially_unassessed_gap_is_unresolved():
     obs, s = _burn_in_gap_panel()
     obs = obs[~((obs.symbol == "G") & obs.date.isin(s[4:8]))]      # gap now spans sessions 1-7: 1-4 not assessed
-    cal = PC.pit_calendar(obs, CAL_CFG, MT.PerTestAlpha(0.01))
+    cal = PC.pit_calendar(obs, CAL_CFG, IN_FAMILY)
     g = PC.attach_gaps_pit(obs, cal).set_index(["symbol", "date"]).loc[("G", s[8])]
-    assert g.gap_sessions == 7 and g.gap_unassessed == 4 and g.gap_status == PC.GAP_UNRESOLVED
+    assert g.gap_sessions == 7 and g.gap_unresolved_sessions == 4 and g.gap_status == PC.GAP_UNRESOLVED
     assert pd.isna(g.eff_gap_asof) and g.eff_gap_min == 3 and bool(g.eff_gap_positive_asof)
 
 
@@ -429,7 +430,7 @@ def test_flag_scope_marks_tests_outside_declared_family(panel):
     small = MT.FixedFamilyBonferroni(0.01, 50)                       # family exhausted early in the sample
     cal = PC.pit_calendar(panel, CAL_CFG, small, SM.delistings())
     batch, _ = PC.pit_batch_days(panel, FIT_CFG, small)
-    for t, flag in ((cal, "flag_source_missing"), (batch, "flagged")):
+    for t, flag in ((cal, "diag_flag_source_missing"), (batch, "diag_flagged")):
         assert set(t.flag_scope) <= set(MT.SCOPES)
         assert (t.flag_scope[t[flag].isna()] == "not_assessed").all()
         hit = t[t[flag].fillna(False).astype(bool)]
@@ -439,7 +440,7 @@ def test_flag_scope_marks_tests_outside_declared_family(panel):
     assert (cal.flag_scope == "flagged_outside_declared_family").any()     # later injected episodes
     assert (batch.flag_scope == "flagged_outside_declared_family").any()
     pt = PC.pit_calendar(panel, CAL_CFG, MT.PerTestAlpha(0.01))
-    assert set(pt.flag_scope[pt.flag_source_missing.fillna(False).astype(bool)]) == {"flagged_no_family_claim"}
+    assert set(pt.flag_scope[pt.diag_flag_source_missing.fillna(False).astype(bool)]) == {"flagged_no_family_claim"}
 
 
 def test_policy_recorded_on_every_decision(full):
@@ -452,15 +453,103 @@ def test_policy_recorded_on_every_decision(full):
 
 # ---------------------------------------------------------------- detection sanity (synthetic episodes)
 
-def test_injected_episodes_detected(full):
-    cal, _, batch, _ = full["fixed_family_bonferroni"]
-    tiers = cal.set_index("date").missing_tier
-    assert all(tiers.loc[d] == "MASS" for d in SM.EVENTS["mass_missing_days"])
-    assert all(tiers.loc[d] == "PARTIAL" for d in SM.EVENTS["partial_missing_days"])
-    day = PC.batch_flag_by_date(batch).set_index("date").batch_ohlc_day
+def test_injected_episodes_detected(panel, full):
+    cal = full["fixed_family_bonferroni"][0]                          # calendar: ~1300 tests < family 1500
+    batch, _ = PC.pit_batch_days(panel, FIT_CFG, IN_FAMILY)           # batch: ~4200 tests, needs a larger family
+    c = cal.set_index("date")
+    assert (cal.within_declared_family[cal.test_status == PC.ASSESSED] == 1).all()
+    for col in ("diag_missing_tier", "action_missing_tier"):
+        assert all(c[col].loc[d] == "MASS" for d in SM.EVENTS["mass_missing_days"])
+        assert all(c[col].loc[d] == "PARTIAL" for d in SM.EVENTS["partial_missing_days"])
+    day = PC.batch_flag_by_date(batch).set_index("date")
     for d in SM.EVENTS["batch_high_lt_low_days"] + SM.EVENTS["batch_open_outside_days"]:
-        assert day.loc[d] is True or bool(day.loc[d])
-    assert day[day.index.year == 2010].isna().all()               # burn-in year: not assessed, not "clean"
+        assert day.diag_batch_ohlc_day.loc[d] == True and day.action_batch_ohlc_day.loc[d] == True  # noqa: E712
+    y10 = day[day.index.year == 2010]                                 # burn-in year: not assessed, not "clean"
+    assert y10.diag_batch_ohlc_day.isna().all() and y10.action_batch_ohlc_day.isna().all()
+
+
+def test_no_unqualified_action_columns(full):
+    cal, gaps, batch, _ = full["fixed_family_bonferroni"]
+    assert not {"flag_source_missing", "missing_tier"} & set(cal.columns)
+    assert "flagged" not in batch.columns and "batch_ohlc_day" not in PC.batch_flag_by_date(batch).columns
+    assert {"eff_gap", "gap_unassessed"}.isdisjoint(gaps.columns)
+
+
+# ---------------------------------------------------------------- outside-family flags are diagnostic only (review 2)
+
+EXHAUSTED = MT.FixedFamilyBonferroni(0.01, 120)   # family exhausted in 2010 (calendar) / early 2011 (batch)
+
+
+@pytest.fixture(scope="module")
+def exhausted(panel):
+    cal = PC.pit_calendar(panel, CAL_CFG, EXHAUSTED, SM.delistings())
+    batch, _ = PC.pit_batch_days(panel, FIT_CFG, EXHAUSTED)
+    return cal, batch, PC.batch_flag_by_date(batch), PC.attach_gaps_pit(panel[["symbol", "date"]], cal)
+
+
+def test_family_exhausted_before_injected_episodes(exhausted):
+    cal, batch, _, _ = exhausted
+    last_cal = cal[cal.test_index == EXHAUSTED.family_size].date.iloc[0]
+    last_batch = batch[batch.test_index == EXHAUSTED.family_size].date.iloc[0]
+    episodes = SM.EVENTS["mass_missing_days"] + SM.EVENTS["partial_missing_days"]
+    batch_eps = SM.EVENTS["batch_high_lt_low_days"] + SM.EVENTS["batch_open_outside_days"]
+    assert last_cal < min(episodes) and last_batch < min(batch_eps)   # every injected episode is after exhaustion
+
+
+def test_outside_family_missing_days_are_not_actionable(exhausted):
+    cal = exhausted[0].set_index("date")
+    for d in SM.EVENTS["mass_missing_days"] + SM.EVENTS["partial_missing_days"]:
+        r = cal.loc[d]
+        assert r.diag_flag_source_missing == True and r.diag_missing_tier in ("MASS", "PARTIAL")   # noqa: E712
+        assert r.flag_scope == "flagged_outside_declared_family" and r.action_scope == "outside_declared_family"
+        assert r.action_source_missing is pd.NA and r.action_missing_tier == "NOT_IN_SCOPE"
+    assert not cal.action_missing_tier.isin(["MASS", "PARTIAL"])[cal.within_declared_family != 1].any()
+
+
+def test_outside_family_batch_days_are_not_actionable(exhausted):
+    _, batch, day, _ = exhausted
+    day = day.set_index("date")
+    for d in SM.EVENTS["batch_high_lt_low_days"] + SM.EVENTS["batch_open_outside_days"]:
+        assert day.diag_batch_ohlc_day.loc[d] == True                  # noqa: E712  diagnostic signal preserved
+        assert day.action_batch_ohlc_day.loc[d] is pd.NA                # not returned as an in-family QA flag
+        assert day.n_flags_outside_declared_family.loc[d] >= 1
+    out = batch[batch.within_declared_family == 0]
+    assert out.action_flagged.isna().all() and (out.action_scope == "outside_declared_family").all()
+    assert (day.action_batch_ohlc_day.fillna(False) == True).sum() == \
+        batch[batch.flag_scope == "flagged_within_declared_family"].date.nunique()           # noqa: E712
+
+
+def _gaps_spanning(panel, d):
+    """(symbol, next observation date) for symbols observed before and after day d but absent on d."""
+    on_d = set(panel.symbol[panel.date == d])
+    out = []
+    for s_, g in panel.groupby("symbol"):
+        if s_ in on_d or not (g.date < d).any() or not (g.date > d).any():
+            continue
+        out.append((s_, g.date[g.date > d].min()))
+    return out
+
+
+def test_outside_family_missing_day_does_not_resolve_gaps(panel, exhausted, full):
+    """A gap spanning an outside-family source-missing day stays unresolved instead of using that flag; with an
+    in-family decision the same gap is resolved and counts the day as source-missing."""
+    d = SM.EVENTS["mass_missing_days"][0]
+    spans = _gaps_spanning(panel, d)
+    assert len(spans) >= 5
+    out = exhausted[3].set_index(["symbol", "date"])
+    inn = full["fixed_family_bonferroni"][1].set_index(["symbol", "date"])
+    for key in spans:
+        assert out.loc[key].gap_status == PC.GAP_UNRESOLVED and pd.isna(out.loc[key].eff_gap_asof)
+        assert inn.loc[key].gap_status == PC.GAP_RESOLVED and inn.loc[key].gap_source_missing >= 1
+
+
+def test_no_family_claim_policies_are_never_actionable(full):
+    for name in ("per_test_alpha", "seen_so_far_bonferroni"):
+        cal, gaps, batch, _ = full[name]
+        assert cal.action_source_missing.isna().all() and set(cal.action_missing_tier) <= {"NOT_IN_SCOPE", "NOT_ASSESSED"}
+        assert batch.action_flagged.isna().all() and PC.batch_flag_by_date(batch).action_batch_ohlc_day.isna().all()
+        assert cal.diag_flag_source_missing.fillna(False).astype(bool).any()        # diagnostics still visible
+        assert (gaps[gaps.gap_sessions > 0].gap_status == PC.GAP_UNRESOLVED).all()  # no actionable gap split
 
 
 def test_ohlc_flags_match_legacy_definitions(panel):

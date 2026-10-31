@@ -29,7 +29,7 @@ The new PIT functions are not yet wired into a pipeline, and end-to-end PIT vali
   - `pit_batch_days`: the error rate comes from the prior-year snapshot only, so the evaluation day's errors are excluded, and n is the number of traded rows.
   - `batch_flag_by_date`.
 - `tests/synthetic_market.py`: SYNTHETIC panel (2010–2014). It includes listings, silent exits, delistings with metadata, suspensions (one longer than the active window), sporadic absences, MASS and PARTIAL source-missing days, background and batch OHLC errors, and no-trade rows. It also provides `perturb_after`.
-- `tests/test_pit_calendar_calibration.py`: 95 tests over 14 cutoffs at e2ecca1; 115 tests over 17 cutoffs after the review corrections. They cover:
+- `tests/test_pit_calendar_calibration.py`: 95 tests over 14 cutoffs at e2ecca1; 115 tests over 17 cutoffs after the first review corrections; 121 after the second. They cover:
   - prefix invariance (all three policies) and future-perturbation invariance;
   - snapshot dating, burn-in, append-only merge, invariant violations;
   - policy requirement and claims;
@@ -71,6 +71,29 @@ New tests (synthetic):
 
 Mutation check: the e2ecca1 `pit_calendar.py` fails 9 of the targeted new tests, and the e2ecca1 stop rule alone fails 5 re-entry tests.
 
+### Review corrections, round 2 (GPT-6 re-review of 79d38b4)
+
+**Problem.** Outside-family flags propagated into unqualified summaries. `batch_flag_by_date` returned `batch_ohlc_day = True`, and `pit_calendar` returned `missing_tier = MASS/PARTIAL`, even when the flag fell outside the declared Bonferroni family.
+
+**Fix.**
+- **Diagnostic and actionable outputs are separated:**
+  - Raw outcomes are exposed only as diagnostics: `diag_flag_source_missing`, `diag_missing_tier`, `diag_flagged` and `diag_batch_ohlc_day`.
+  - Actionable values come from a new function, `pit_multiple_testing.actionable()`. The actionable columns are `action_source_missing`, `action_missing_tier`, `action_flagged` and `action_batch_ohlc_day`, plus `action_scope`. They are True/False only inside a declared `FixedFamilyBonferroni` family. Otherwise they are `<NA>`, or `NOT_IN_SCOPE` / `NOT_ASSESSED` for the tier.
+  - `batch_flag_by_date` also reports `n_flags_outside_declared_family`.
+- **Unqualified columns are removed:** `flag_source_missing`, `missing_tier`, `flagged` and `batch_ohlc_day`.
+- **Gaps use actionable flags only.** `gap_unassessed` is renamed `gap_unresolved_sessions`. A gap spanning an outside-family or no-family-claim session stays `unresolved`.
+
+**New tests** (synthetic; the declared family size is 120, exhausted before every injected episode):
+- outside-family MASS/PARTIAL days keep their diagnostic flag and tier but are `NOT_IN_SCOPE` / `<NA>` as actions;
+- outside-family batch-error days are `diag_batch_ohlc_day = True` but `action_batch_ohlc_day = <NA>`;
+- a gap spanning an outside-family MASS day is unresolved, whereas the in-family run resolves it as source-missing;
+- policies without a family claim are never actionable;
+- no unqualified columns remain.
+
+The injected-episode detection test now uses an in-family policy for the batch family. With a family of 1500, the batch family (4 checks a day) was exhausted before the 2013 episode, which is exactly the case raised in the review.
+
+**Mutation check.** Making actions ignore the family (the 79d38b4 behaviour) fails 4 of the 5 new targeted tests. The remaining one is a setup assertion.
+
 ### Unchanged (verified by SHA-256 test)
 `hoseqa/calendar_qa.py`, `rows.py`, `pipeline.py`, `bands.py`, `adjustment.py`, `universe.py`, `io.py`.
 
@@ -89,7 +112,7 @@ Every one is caught by the invariance tests, the targeted tests, or the snapshot
 ```
 HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/
 ```
-Result at e2ecca1: **242 passed, 4 skipped** (147 PR 1 + 95 new). After the review corrections: **262 passed, 4 skipped** (147 + 115). In both runs the 4 skipped tests are the archival tests that need excluded artefacts. Environment: Python 3.13.18, numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, pytest 9.2.0 (scratch venv).
+Result at e2ecca1: **242 passed, 4 skipped** (147 PR 1 + 95 new). After the first review corrections: **262 passed, 4 skipped** (147 + 115). After the second: **268 passed, 4 skipped** (147 + 121). In both runs the 4 skipped tests are the archival tests that need excluded artefacts. Environment: Python 3.13.18, numpy 2.5.4, pandas 3.1.0, scipy 1.18.1, pytest 9.2.0 (scratch venv).
 
 ## PR 1 — fail-closed input protection and data manifest (2026-10-31)
 
