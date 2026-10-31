@@ -32,7 +32,7 @@ Full description: `docs/PRICE_LIMIT_REGIMES.md`.
   - conflict and coverage reports.
 - `hosemeta/price_limits.py`: loader for the committed tables.
 - `hoseqa/retro_band_diagnostics.py`: the legacy band discovery and change point, unchanged, labelled `retrospective_descriptive`; the lookups refuse its output.
-- `tests/test_pit_price_limits.py`: 56 synthetic tests at 98895c9 (71 after the review corrections). They cover:
+- `tests/test_pit_price_limits.py`: 56 synthetic tests at 98895c9 (71 after the first review corrections, 94 after the second). They cover:
   - boundary sessions around 2008-08-18 and 2013-01-15;
   - publication dates before and after effective dates;
   - missing public dates;
@@ -108,6 +108,31 @@ Rule ends are now honoured only when knowable at `asof`. As a result, under `pre
 - public dates ignored.
 
 **Rerun:** **339 passed, 4 skipped** (268 + 71).
+
+### PR 3 review corrections, round 2 (GPT-6 re-review of 40a0879)
+
+**Blocker: a future unpublished successor changed an earlier as-of decision.**
+- `_resolve` used the presence of a later successor row to decide whether a rule's `effective_end` applied.
+- The GPT-6 counterexample was reproduced exactly. Old HOSE rule ±5%, effective 2010-01-04 to 2010-06-30; query date and `asof` 2010-07-15. With the old rule alone the result was `UNKNOWN_NO_RULE`. Adding a ±7% successor effective and published on 2010-08-02 changed it to `OK 5%`.
+
+**Fix:**
+- The successor logic is removed, and each row is resolved independently.
+- The end of a rule now has its own provenance, `end_known_date` and `end_known_basis`, added to both rule tables. An end published after `asof` is invisible, so the rule continues as known at `asof`. An end whose public date is not established gives `UNKNOWN_EXPIRY_PUBLIC_DATE` (fail closed), unless the explicit `allow_public_at_effective` is set.
+- Reference values: the HOSE ±5% and HNX ±7% ends were known on 2013-01-10; the UPCoM ±10% end on 2015-07-01 (upper bound); the HOSE pre-2016 tick ends on 2016-08-25. The coverage report is unchanged.
+
+**New synthetic tests:**
+- the exact counterexample for limits and for ticks, under both policies and three end-knowledge cases;
+- future rows, including successors, overlaps, and rows effective before and after the cutoff, added to the reference limit table (6 cutoffs) and tick table (8 cutoffs);
+- randomised synthetic tables with future rows added or removed;
+- rows with an unknown public date;
+- `end_known` validation.
+
+**Mutation check:** three faults were tried, each failing between 7 and 13 tests:
+- successor-presence dependence;
+- an end honoured regardless of when it was known;
+- successor visibility taken from the table, which is the 40a0879 logic.
+
+**Rerun:** **362 passed, 4 skipped** (268 + 94).
 
 ## PR 2 — point-in-time calibration, calendar and batch-error detection (2026-10-31)
 

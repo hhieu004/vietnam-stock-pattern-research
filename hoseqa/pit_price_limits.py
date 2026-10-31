@@ -14,8 +14,13 @@ Two separate outputs per query (session t evaluated at `asof`, default t):
    * the row is visible at asof: a row whose known public_date is after asof is INVISIBLE (no trace in the output);
      a row without an established public_date gives UNKNOWN_PUBLIC_DATE unless allow_public_at_effective=True
      (explicit, documented assumption: a rule in force is displayed on the price board from its effective session);
-   * effective_start <= t; the row's effective_end is honoured only if the end is knowable at asof, i.e. a
-     successor row is visible at asof (or the table has no successor at all); otherwise the rule continues as known;
+   * effective_start <= t; the row's effective_end is honoured only if the END itself was public by asof
+     (end_known_date <= asof, from the row's own provenance). An end published after asof is invisible, exactly like
+     a rule published after asof: the rule continues as known at asof. A recorded end whose public date is not
+     established gives UNKNOWN_EXPIRY_PUBLIC_DATE for t > effective_end (fail closed), unless
+     allow_public_at_effective=True (then the end counts as public from the session after effective_end). Rows are
+     resolved independently: no row's presence (e.g. a later successor) changes how another row is read, so adding or
+     removing any row published after asof cannot change an as-of result;
    * evidence_status >= `min_evidence` (required; no default);
    * no other eligible row with a different value covers t (CONFLICT);
    * `continuation_policy` (required; no default; decision P1 is OPEN) says how continuation is treated:
@@ -51,22 +56,23 @@ UNKNOWN_VENUE = "UNKNOWN_VENUE"
 UNKNOWN_NO_RULE = "UNKNOWN_NO_RULE"
 UNKNOWN_EVIDENCE = "UNKNOWN_EVIDENCE_BELOW_MIN"
 UNKNOWN_PUBLIC_DATE = "UNKNOWN_PUBLIC_DATE"
+UNKNOWN_EXPIRY_PUBLIC_DATE = "UNKNOWN_EXPIRY_PUBLIC_DATE"
 UNCONFIRMED_AS_OF = "UNCONFIRMED_AS_OF"
 CONFLICT = "CONFLICT"
 UNKNOWN_SESSION_TYPE = "UNKNOWN_SESSION_TYPE"
-STATES = (OK, UNKNOWN_VENUE, UNKNOWN_NO_RULE, UNKNOWN_EVIDENCE, UNKNOWN_PUBLIC_DATE, UNCONFIRMED_AS_OF, CONFLICT,
-          UNKNOWN_SESSION_TYPE)
+STATES = (OK, UNKNOWN_VENUE, UNKNOWN_NO_RULE, UNKNOWN_EVIDENCE, UNKNOWN_PUBLIC_DATE, UNKNOWN_EXPIRY_PUBLIC_DATE,
+          UNCONFIRMED_AS_OF, CONFLICT, UNKNOWN_SESSION_TYPE)
 RETRO_ASOF = np.datetime64("2200-01-01", "ns")      # "everything known" for the archival view
 
 LIMIT_COLUMNS = ["regime_id", "venue", "instrument_category", "session_type", "limit_pct", "effective_start",
-                 "effective_end", "public_date", "public_date_basis", "document_ref", "source_urls", "evidence_status",
-                 "reviewer_notes"]
+                 "effective_end", "public_date", "public_date_basis", "end_known_date", "end_known_basis", "document_ref",
+                 "source_urls", "evidence_status", "reviewer_notes"]
 TICK_COLUMNS = ["tick_id", "venue", "instrument_category", "price_from_vnd", "price_to_vnd", "tick_vnd", "effective_start",
-                "effective_end", "public_date", "public_date_basis", "document_ref", "source_urls", "evidence_status",
-                "reviewer_notes"]
+                "effective_end", "public_date", "public_date_basis", "end_known_date", "end_known_basis", "document_ref",
+                "source_urls", "evidence_status", "reviewer_notes"]
 CONFIRMATION_COLUMNS = ["confirmation_id", "target_kind", "target_id", "confirmed_through", "source_published",
                         "source_published_basis", "source_ref", "source_urls", "evidence_status", "notes"]
-DATE_COLUMNS = ("effective_start", "effective_end", "public_date")
+DATE_COLUMNS = ("effective_start", "effective_end", "public_date", "end_known_date")
 
 
 class RegimeError(ValueError):
@@ -120,6 +126,8 @@ def _validate_rows(raw: pd.DataFrame, columns, id_col, kind) -> pd.DataFrame:
         raise RegimeError(f"{kind}: effective_end before effective_start")
     if (d.public_date.notna() & _blank(d.public_date_basis)).any():
         raise RegimeError(f"{kind}: public_date needs a public_date_basis")
+    if (d.end_known_date.notna() & (d.effective_end.isna() | _blank(d.end_known_basis))).any():
+        raise RegimeError(f"{kind}: end_known_date needs an effective_end and an end_known_basis")
     retro_public = d.public_date.notna() & d.evidence_status.isin(["SECONDARY_RETROSPECTIVE", "UNVERIFIED"])
     if retro_public.any():
         raise RegimeError(f"{kind}: a retrospective or unverified source cannot establish a public_date (no backdating): "
@@ -155,23 +163,6 @@ def _validate_confirmations(raw: pd.DataFrame | None, rows: pd.DataFrame, id_col
     return c.reset_index(drop=True)
 
 
-def _successors(d: pd.DataFrame, key, overlap=None) -> np.ndarray:
-    """Index of the earliest later-starting dated row with the same key (and overlapping bracket), or -1."""
-    succ = np.full(len(d), -1)
-    for i, r in d.iterrows():
-        if pd.isna(r.effective_start):
-            continue
-        same = np.ones(len(d), bool)
-        for k in key:
-            same &= (d[k] == r[k]).to_numpy()
-        later = same & d.effective_start.notna().to_numpy() & (d.effective_start > r.effective_start).to_numpy()
-        if overlap is not None:
-            later &= overlap(d, r)
-        if later.any():
-            succ[i] = int(d.effective_start.where(later).idxmin())
-    return succ
-
-
 def validate_limit_regimes(raw: pd.DataFrame, confirmations: pd.DataFrame | None = None) -> RegimeTable:
     d = _validate_rows(raw, LIMIT_COLUMNS, "regime_id", "price_limit_regimes")
     if not d.session_type.isin(SESSION_TYPES).all():
@@ -179,7 +170,6 @@ def validate_limit_regimes(raw: pd.DataFrame, confirmations: pd.DataFrame | None
     d["limit_pct"] = pd.to_numeric(d.limit_pct, errors="raise").astype(float)
     if ((d.limit_pct <= 0) | (d.limit_pct >= 100)).any():
         raise RegimeError("price_limit_regimes: limit_pct must be in (0, 100)")
-    d["successor"] = _successors(d, ["venue", "instrument_category", "session_type"])
     return RegimeTable("limits", d, _validate_confirmations(confirmations, d, "regime_id", "limits"))
 
 
@@ -190,8 +180,6 @@ def validate_tick_regimes(raw: pd.DataFrame, confirmations: pd.DataFrame | None 
     d["tick_vnd"] = pd.to_numeric(d.tick_vnd, errors="raise").astype(float)
     if (d.tick_vnd <= 0).any() or (d.price_to_vnd <= d.price_from_vnd).any():
         raise RegimeError("tick_size_regimes: tick_vnd > 0 and price_from < price_to required")
-    ov = lambda dd, r: ((dd.price_from_vnd < r.price_to_vnd) & (r.price_from_vnd < dd.price_to_vnd)).to_numpy()  # noqa: E731
-    d["successor"] = _successors(d, ["venue", "instrument_category"], ov)
     return RegimeTable("ticks", d, _validate_confirmations(confirmations, d, "tick_id", "ticks"))
 
 
@@ -213,8 +201,11 @@ def _policy(p) -> str:
     return p
 
 
-def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_col, policy, extra_mask=None):
-    """State machine for queries (venue[i], date d[i], asof a[i]); returns per-query arrays."""
+def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_col, policy, extra_mask=None,
+             retro=False):
+    """State machine for queries (venue[i], date d[i], asof a[i]); returns per-query arrays. Each row is read on its
+    own (no cross-row logic), so rows invisible at asof cannot influence the result. retro=True: archival view in
+    which every recorded end is honoured."""
     t, conf = table.df, table.confirmations
     n = len(d)
     v = np.asarray(venue, dtype=object)
@@ -222,13 +213,14 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
     cand = np.full(n, np.nan)
     rid = np.full(n, "", dtype=object)
     ev = np.full(n, "", dtype=object)
+    why = np.full(n, "", dtype=object)                 # reason for stage 1 (public date or expiry public date)
     conf_thr = np.full(n, np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
     best = np.full(n, -1)                  # 0 matched, 1 evidence ok, 2 public ok, 3 confirmation/policy ok
     n_el = np.zeros(n, int)
     el_val = np.full(n, np.nan)
     conflict = np.zeros(n, bool)
     sub = t[rows_mask]
-    for i, r in sub.iterrows():
+    for _, r in sub.iterrows():
         if pd.isna(r.effective_start):
             continue                       # undated rows never apply
         m = vok & (v == r.venue) & (d >= r.effective_start.to_datetime64())
@@ -236,15 +228,19 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
             m &= extra_mask(r)
         if pd.notna(r.public_date):
             m &= a >= r.public_date.to_datetime64()          # published after asof: invisible
+        expiry_unknown = np.zeros(n, bool)
         if pd.notna(r.effective_end):
-            s = int(r.successor)
-            if s >= 0:
-                sr = t.loc[s]
-                succ_visible = (a >= sr.public_date.to_datetime64()) if pd.notna(sr.public_date) else np.ones(n, bool)
+            after = d > r.effective_end.to_datetime64()
+            if retro:
+                ended = after
+            elif pd.notna(r.end_known_date):
+                ended = after & (a >= r.end_known_date.to_datetime64())   # end published after asof: invisible
+            elif allow_pub:
+                ended = after & (a > r.effective_end.to_datetime64())
             else:
-                succ_visible = np.ones(n, bool)
-            # the end is honoured only where it is knowable at asof; otherwise the rule continues as known
-            m &= ~(succ_visible & (d > r.effective_end.to_datetime64()))
+                ended = np.zeros(n, bool)
+                expiry_unknown = after                            # end recorded, its public date not established
+            m &= ~ended
         if not m.any():
             continue
         e_ok = bool(r.evidence_rank >= rank)
@@ -254,6 +250,7 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
             p_ok = a >= r.effective_start.to_datetime64()
         else:
             p_ok = np.zeros(n, bool)
+        p_ok = p_ok & ~expiry_unknown
         cr = conf[(conf.target_id == r.iloc[0]) & (conf.evidence_rank >= rank)]
         thr = np.full(n, np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
         for c in cr.itertuples():
@@ -265,12 +262,13 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
         stage = np.where(p_ok, np.where(c_ok, 3, 2), 1) if e_ok else np.zeros(n, int)
         upd = m & (stage > best)
         cand[upd], rid[upd], ev[upd], best[upd], conf_thr[upd] = r[value_col], r.iloc[0], r.evidence_status, stage[upd], thr[upd]
+        why[upd] = np.where(expiry_unknown[upd], UNKNOWN_EXPIRY_PUBLIC_DATE, UNKNOWN_PUBLIC_DATE)
         elig = m & e_ok & p_ok
         conflict |= elig & (n_el > 0) & ~np.isclose(el_val, r[value_col])
         el_val[elig & (n_el == 0)] = r[value_col]
         n_el += elig
     st = np.select([best == 0, best == 1, best == 2, best == 3],
-                   [UNKNOWN_EVIDENCE, UNKNOWN_PUBLIC_DATE, UNCONFIRMED_AS_OF, OK], default=UNKNOWN_NO_RULE).astype(object)
+                   [UNKNOWN_EVIDENCE, why, UNCONFIRMED_AS_OF, OK], default=UNKNOWN_NO_RULE).astype(object)
     st = np.where(conflict, CONFLICT, st)
     st = np.where(vok, st, UNKNOWN_VENUE)
     val = np.where(st == OK, cand, np.nan)
@@ -294,7 +292,7 @@ def _queries(venue, dates, asof):
 def _with_retro(table, mask, v, d, a, rank, allow_pub, value_col, policy, extra=None):
     st, val, cand, rid, ev, thr = _resolve(table, mask, v, d, a, rank, allow_pub, value_col, policy, extra)
     rst, rval, rcand, rrid, _, rthr = _resolve(table, mask, v, d, np.full(len(d), RETRO_ASOF), rank, allow_pub, value_col,
-                                              "require_confirmation_published_by_asof", extra)
+                                              "require_confirmation_published_by_asof", extra, retro=True)
     retro_state = np.where(rst == OK, "RETRO_CONFIRMED", np.where(rst == UNCONFIRMED_AS_OF, "RETRO_UNCONFIRMED",
                                                                   np.char.add("RETRO_", rst.astype(str))))
     retro_value = np.where(np.isin(rst, [OK, UNCONFIRMED_AS_OF]), rcand, np.nan)

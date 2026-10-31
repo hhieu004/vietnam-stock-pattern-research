@@ -41,13 +41,16 @@ def raw_tables():
 def syn_limits(rows, confs=()):
     """SYNTHETIC limit table (+ confirmations) from partial dicts."""
     base = {"instrument_category": "equity", "session_type": "regular", "effective_end": "", "public_date": "",
-            "public_date_basis": "", "document_ref": "SYNTHETIC", "source_urls": "synthetic://test",
-            "evidence_status": "SECONDARY_CONTEMPORANEOUS", "reviewer_notes": "SYNTHETIC test fixture"}
+            "public_date_basis": "", "end_known_date": "", "end_known_basis": "", "document_ref": "SYNTHETIC",
+            "source_urls": "synthetic://test", "evidence_status": "SECONDARY_CONTEMPORANEOUS",
+            "reviewer_notes": "SYNTHETIC test fixture"}
     out = []
     for i, r in enumerate(rows):
-        x = {**base, "regime_id": f"SYN-{i}", **r}
+        x = {**base, "regime_id": r.get("regime_id", f"SYN-{i}"), **r}
         if x["public_date"] and not x["public_date_basis"]:
             x["public_date_basis"] = "synthetic"
+        if x["end_known_date"] and not x["end_known_basis"]:
+            x["end_known_basis"] = "synthetic"
         out.append(x)
     cbase = {"target_kind": "limits", "source_published_basis": "synthetic", "source_ref": "SYNTHETIC",
              "source_urls": "synthetic://test", "evidence_status": "SECONDARY_CONTEMPORANEOUS", "notes": ""}
@@ -56,13 +59,24 @@ def syn_limits(rows, confs=()):
                                      pd.DataFrame(cf, columns=PL.CONFIRMATION_COLUMNS))
 
 
+def syn_tick_rows(rows):
+    """SYNTHETIC tick table from partial dicts."""
+    base = {"instrument_category": "equity", "price_from_vnd": "0", "price_to_vnd": "", "effective_end": "",
+            "public_date": "", "public_date_basis": "", "end_known_date": "", "end_known_basis": "",
+            "document_ref": "SYNTHETIC", "source_urls": "synthetic://test", "evidence_status": "SECONDARY_CONTEMPORANEOUS",
+            "reviewer_notes": "SYNTHETIC"}
+    out = []
+    for i, r in enumerate(rows):
+        x = {**base, "tick_id": r.get("tick_id", f"SYN-T{i}"), **r}
+        x["public_date_basis"] = x["public_date_basis"] or ("synthetic" if x["public_date"] else "")
+        x["end_known_basis"] = x["end_known_basis"] or ("synthetic" if x["end_known_date"] else "")
+        out.append(x)
+    return PL.validate_tick_regimes(pd.DataFrame(out)[PL.TICK_COLUMNS])
+
+
 def syn_ticks(tick_vnd=100.0, start="2009-01-02"):
-    df = pd.DataFrame([{"tick_id": f"SYN-T-{v}", "venue": v, "instrument_category": "equity", "price_from_vnd": "0",
-                        "price_to_vnd": "", "tick_vnd": str(tick_vnd), "effective_start": start, "effective_end": "",
-                        "public_date": start, "public_date_basis": "synthetic", "document_ref": "SYNTHETIC",
-                        "source_urls": "synthetic://test", "evidence_status": "SECONDARY_CONTEMPORANEOUS",
-                        "reviewer_notes": "SYNTHETIC"} for v in PL.VENUES])
-    return PL.validate_tick_regimes(df[PL.TICK_COLUMNS])
+    return syn_tick_rows([{"tick_id": f"SYN-T-{v}", "venue": v, "tick_vnd": str(tick_vnd), "effective_start": start,
+                           "public_date": start} for v in PL.VENUES])
 
 
 # ---------------------------------------------------------------- committed reference tables
@@ -149,9 +163,9 @@ def test_publication_preceding_effective_date():
     assert r.retro_limit_pct.iloc[0] == 7.0 and bool(r.retro_differs.iloc[0])     # archival view differs, diagnostic
 
 
-def _pub_after():
+def _pub_after(end_known="2011-07-08"):
     return syn_limits([{"venue": "HOSE", "limit_pct": "5", "effective_start": "2011-01-03", "effective_end": "2011-06-30",
-                        "public_date": "2011-01-03"},
+                        "public_date": "2011-01-03", "end_known_date": end_known},
                        {"venue": "HOSE", "limit_pct": "6", "effective_start": "2011-07-01", "public_date": "2011-07-08"}])
 
 
@@ -162,6 +176,8 @@ def test_publication_following_effective_date():
     assert list(r.retro_limit_pct) == [5, 6, 6, 6] and list(r.retro_differs) == [False, True, True, False]
     r2 = LK(t, "HOSE", D("2011-07-04"), allow_public_at_effective=True)
     assert r2.limit_pct.iloc[0] == 5                                    # the flag never overrides a known public date
+    u = LK(_pub_after(end_known=""), "HOSE", D("2011-07-01", "2011-07-08"))
+    assert list(u.state) == ["UNKNOWN_EXPIRY_PUBLIC_DATE", "OK"] and u.limit_pct.iloc[1] == 6   # end publicity unknown
 
 
 def test_missing_public_date_is_unknown_unless_assumption_is_explicit():
@@ -277,7 +293,7 @@ def test_unknown_session_type():
 
 def test_gap_between_regimes_is_unknown():
     t = syn_limits([{"venue": "HOSE", "limit_pct": "5", "effective_start": "2010-01-04", "effective_end": "2010-06-30",
-                     "public_date": "2010-01-04"},
+                     "public_date": "2010-01-04", "end_known_date": "2010-06-20"},
                     {"venue": "HOSE", "limit_pct": "7", "effective_start": "2010-08-02", "public_date": "2010-06-20"}])
     r = LK(t, "HOSE", D("2010-06-30", "2010-07-15", "2010-08-02"))
     assert list(r.state) == ["OK", "UNKNOWN_NO_RULE", "OK"]
@@ -405,19 +421,150 @@ def test_band_check_prefix_and_future_perturbation(panel, c):
         assert_frame_equal(up(BC(_rows(SM.perturb_after(panel, c)), ticks, pol)), up(full))
 
 
+def _future_rows(c, raw, id_prefix):
+    """SYNTHETIC rows all published AFTER cutoff c, with effective dates before, around and after c (successors of the
+    reference rules, overlapping rules, ends with late end_known_date)."""
+    pub = (pd.Timestamp(c) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    eff = [pd.Timestamp("2008-01-02"), pd.Timestamp(c) - pd.Timedelta(days=30), pd.Timestamp(c) + pd.Timedelta(days=10)]
+    rows = []
+    for v in PL.VENUES:
+        for k, e in enumerate(eff):
+            rows.append({**raw.iloc[0].to_dict(), raw.columns[0]: f"{id_prefix}-{v}-{k}", "venue": v,
+                         "effective_start": e.strftime("%Y-%m-%d"), "effective_end": "", "public_date": pub,
+                         "public_date_basis": "synthetic", "end_known_date": "", "end_known_basis": "",
+                         "evidence_status": "SECONDARY_CONTEMPORANEOUS", "reviewer_notes": "SYNTHETIC future-published row"})
+    return pd.DataFrame(rows)
+
+
 @pytest.mark.parametrize("c", CUTOFFS)
 def test_regime_table_future_perturbation(c):
-    """Rule rows published after the cutoff (any effective dates) cannot change as-of lookups for dates <= cutoff."""
+    """Rule rows published after the cutoff (any effective dates, including future successors) cannot change any
+    actionable as-of column for dates <= cutoff, under either policy."""
     raw, conf = raw_tables()
-    pub = (pd.Timestamp(c) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    extra = pd.DataFrame([{**raw.iloc[0].to_dict(), "regime_id": f"SYN-FUTURE-{v}", "venue": v, "limit_pct": "3",
-                           "effective_start": "2008-01-02", "effective_end": "", "public_date": pub,
-                           "reviewer_notes": "SYNTHETIC future-published row"} for v in PL.VENUES])
+    extra = _future_rows(c, raw, "SYN-FUT")
+    extra["limit_pct"] = ["3", "4", "9"] * len(PL.VENUES)
     pert = PL.validate_limit_regimes(pd.concat([raw, extra], ignore_index=True), conf)
     dates = pd.bdate_range("2009-10-28", c)
     for v in PL.VENUES:
         for pol in (PA, PB):
             assert_frame_equal(LK(L, v, dates, policy=pol)[ASOF_COLS], LK(pert, v, dates, policy=pol)[ASOF_COLS])
+
+
+@pytest.mark.parametrize("c", CUTOFFS + ["2016-09-30", "2018-06-29"])
+def test_tick_table_future_perturbation(c):
+    rd = lambda p: pd.read_csv(p, dtype=str, keep_default_na=False)  # noqa: E731
+    raw, conf = rd(M.TICKS_CSV), rd(M.CONFIRMATIONS_CSV)
+    extra = _future_rows(c, raw, "SYN-FUT-T")
+    extra["price_from_vnd"], extra["price_to_vnd"], extra["tick_vnd"] = "0", "", ["7", "25", "250"] * len(PL.VENUES)
+    pert = PL.validate_tick_regimes(pd.concat([raw, extra], ignore_index=True), conf)
+    dates = pd.bdate_range("2009-10-28", c)
+    cols = ["date", "asof", "venue", "price_vnd", "state", "tick_vnd", "tick_vnd_candidate", "tick_id", "evidence_status"]
+    for v in PL.VENUES:
+        for price in (9_000, 20_000, 60_000):
+            for pol in (PA, PB):
+                a = PL.lookup_ticks(T, v, dates, [price] * len(dates), min_evidence=EV, continuation_policy=pol)[cols]
+                b = PL.lookup_ticks(pert, v, dates, [price] * len(dates), min_evidence=EV, continuation_policy=pol)[cols]
+                assert_frame_equal(a, b)
+
+
+# ---------------------------------------------------------------- review blocker 3: future unpublished successors
+
+OLD = {"regime_id": "SYN-OLD", "venue": "HOSE", "limit_pct": "5", "effective_start": "2010-01-04",
+       "effective_end": "2010-06-30", "public_date": "2010-01-04"}
+NEW_FUTURE = {"regime_id": "SYN-NEW", "venue": "HOSE", "limit_pct": "7", "effective_start": "2010-08-02",
+              "public_date": "2010-08-02"}
+
+
+@pytest.mark.parametrize("policy", [PA, PB])
+@pytest.mark.parametrize("end_known,expect", [("", "UNKNOWN_EXPIRY_PUBLIC_DATE"), ("2010-06-20", "UNKNOWN_NO_RULE"),
+                                              ("2010-07-20", "OK")])
+def test_gpt6_counterexample_future_successor_limits(policy, end_known, expect):
+    """GPT-6 counterexample: TABLE A = old rule only; TABLE B = A + a successor published 2010-08-02. Evaluated on
+    2010-07-15, A and B must give identical actionable results."""
+    old = {**OLD, "end_known_date": end_known}
+    confs = [{"target_id": "SYN-OLD", "confirmed_through": "2010-06-30", "source_published": "2010-01-04"}]
+    a = LK(syn_limits([old], confs), "HOSE", D("2010-07-15"), policy=policy)
+    b = LK(syn_limits([old, NEW_FUTURE], confs), "HOSE", D("2010-07-15"), policy=policy)
+    assert_frame_equal(a[ASOF_COLS], b[ASOF_COLS])
+    if policy == PA:
+        assert a.state.iloc[0] == expect and (a.limit_pct.iloc[0] == 5 if expect == "OK" else np.isnan(a.limit_pct.iloc[0]))
+    assert a.retro_state.iloc[0] == "RETRO_UNKNOWN_NO_RULE"          # archival view: the old rule had ended
+    late = LK(syn_limits([old, NEW_FUTURE], confs), "HOSE", D("2010-08-02"), policy=PA)
+    assert late.limit_pct.iloc[0] == 7 or late.state.iloc[0] == "CONFLICT"
+
+
+@pytest.mark.parametrize("policy", [PA, PB])
+@pytest.mark.parametrize("end_known,expect", [("", "UNKNOWN_EXPIRY_PUBLIC_DATE"), ("2010-06-20", "UNKNOWN_NO_RULE"),
+                                              ("2010-07-20", "OK")])
+def test_gpt6_counterexample_future_successor_ticks(policy, end_known, expect):
+    old = {"tick_id": "SYN-T-OLD", "venue": "HOSE", "tick_vnd": "100", "effective_start": "2010-01-04",
+           "effective_end": "2010-06-30", "public_date": "2010-01-04", "end_known_date": end_known}
+    new = {"tick_id": "SYN-T-NEW", "venue": "HOSE", "tick_vnd": "10", "effective_start": "2010-08-02",
+           "public_date": "2010-08-02"}
+    kw = dict(min_evidence=EV, continuation_policy=policy)
+    a = PL.lookup_ticks(syn_tick_rows([old]), "HOSE", D("2010-07-15"), [20_000], **kw)
+    b = PL.lookup_ticks(syn_tick_rows([old, new]), "HOSE", D("2010-07-15"), [20_000], **kw)
+    cols = ["date", "asof", "venue", "price_vnd", "state", "tick_vnd", "tick_vnd_candidate", "tick_id", "evidence_status"]
+    assert_frame_equal(a[cols], b[cols])
+    if policy == PA:
+        assert a.state.iloc[0] == expect
+
+
+def test_randomised_future_metadata_invariance():
+    """Random SYNTHETIC tables: adding or removing any rows published after the cutoff never changes an actionable
+    as-of column for dates <= cutoff (limits and ticks, both policies)."""
+    rng = np.random.default_rng(11)
+    cut = pd.Timestamp("2012-06-29")
+    days = pd.bdate_range("2009-01-02", "2015-12-31")
+
+    def rand_rows(n, after_cut):
+        out = []
+        for i in range(n):
+            st = days[rng.integers(0, len(days) - 200)]
+            en = st + pd.Timedelta(days=int(rng.integers(30, 900))) if rng.random() < 0.6 else None
+            pub = (cut + pd.Timedelta(days=int(rng.integers(1, 900)))) if after_cut else \
+                min(st, cut) - pd.Timedelta(days=int(rng.integers(0, 60)))
+            ek = (pub + pd.Timedelta(days=int(rng.integers(0, 400)))) if (en is not None and rng.random() < 0.7) else None
+            if not after_cut and ek is not None and rng.random() < 0.5:
+                ek = min(ek, cut)
+            out.append({"venue": rng.choice(["HOSE", "HNX"]), "effective_start": st.strftime("%Y-%m-%d"),
+                        "effective_end": en.strftime("%Y-%m-%d") if en is not None else "",
+                        "public_date": pub.strftime("%Y-%m-%d"),
+                        "end_known_date": ek.strftime("%Y-%m-%d") if ek is not None else "",
+                        "_v": str(int(rng.choice([5, 7, 10])))})
+        return out
+    dates = pd.bdate_range("2010-01-04", cut)
+    for trial in range(6):
+        base, fut = rand_rows(4, False), rand_rows(5, True)
+        lim = lambda rows: syn_limits([{**{k: v for k, v in r.items() if k != "_v"}, "regime_id": f"R{i}", "limit_pct": r["_v"]}  # noqa: E731
+                                       for i, r in enumerate(rows)])
+        tik = lambda rows: syn_tick_rows([{**{k: v for k, v in r.items() if k != "_v"}, "tick_id": f"T{i}", "tick_vnd": r["_v"]}  # noqa: E731
+                                          for i, r in enumerate(rows)])
+        for v in ("HOSE", "HNX"):
+            for pol in (PA, PB):
+                assert_frame_equal(LK(lim(base), v, dates, policy=pol)[ASOF_COLS],
+                                   LK(lim(base + fut), v, dates, policy=pol)[ASOF_COLS])
+                cols = ["date", "state", "tick_vnd", "tick_vnd_candidate", "tick_id"]
+                kw = dict(min_evidence=EV, continuation_policy=pol)
+                assert_frame_equal(PL.lookup_ticks(tik(base), v, dates, [20_000] * len(dates), **kw)[cols],
+                                   PL.lookup_ticks(tik(base + fut), v, dates, [20_000] * len(dates), **kw)[cols])
+
+
+def test_unknown_public_date_rows_never_override_or_conflict():
+    """A row whose public date is not established never ends another rule, never creates a CONFLICT (without the
+    explicit assumption) and never replaces an OK value."""
+    old = {**OLD, "effective_end": "", "end_known_date": ""}
+    undated_pub = {"regime_id": "SYN-UNK", "venue": "HOSE", "limit_pct": "7", "effective_start": "2010-03-01"}
+    a = LK(syn_limits([old]), "HOSE", D("2010-04-01"))
+    b = LK(syn_limits([old, undated_pub]), "HOSE", D("2010-04-01"))
+    assert_frame_equal(a[ASOF_COLS], b[ASOF_COLS]) and a.limit_pct.iloc[0] == 5
+    c = LK(syn_limits([old, undated_pub]), "HOSE", D("2010-04-01"), allow_public_at_effective=True)
+    assert c.state.iloc[0] == "CONFLICT"                              # explicit assumption: both public, values differ
+
+
+def test_end_known_validation():
+    with pytest.raises(PL.RegimeError, match="end_known_date"):
+        syn_limits([{**OLD, "effective_end": "", "end_known_date": "2010-06-20"}])
 
 
 # ---------------------------------------------------------------- no leakage from legacy band discovery

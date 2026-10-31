@@ -21,7 +21,7 @@ This version addresses the GPT-6 review of `98895c9`:
 | `hoseqa/pit_price_limits.py` | Validation (`RegimeTable`) and the lookups `lookup_limits`, `lookup_ticks` and `plausible_max_limit`, plus `price_band`, `band_check`, `find_conflicts` and `coverage_report`. No file I/O, and no import of legacy band discovery. |
 | `hosemeta/price_limits.py` | Loader for the three committed CSVs. |
 | `hoseqa/retro_band_diagnostics.py` | Legacy empirical band discovery and fitted change point, unchanged. Its output is labelled `retrospective_descriptive`, and the lookups refuse it. |
-| `tests/test_pit_price_limits.py` | 71 tests (synthetic OHLCV and synthetic edge-case tables). |
+| `tests/test_pit_price_limits.py` | 94 tests (synthetic OHLCV and synthetic edge-case tables). |
 
 ### Rule rows
 
@@ -34,6 +34,7 @@ This version addresses the GPT-6 review of `98895c9`:
 | `limit_pct` | ± percent of the reference price. |
 | `effective_start`, `effective_end` | `effective_end` blank means no later change recorded. |
 | `public_date` | Date by which the **rule itself** was public, from contemporaneous sources. Blank if not established. |
+| `end_known_date`, `end_known_basis` | Date by which the **end** of the rule (`effective_end`) was public, and why. The end is usually announced with the replacing rule. Blank if not established. |
 | `public_date_basis`, `document_ref`, `source_urls`, `reviewer_notes` | Provenance. |
 | `evidence_status` | `PRIMARY_VERIFIED` > `SECONDARY_CONTEMPORANEOUS` > `SECONDARY_RETROSPECTIVE` > `UNVERIFIED`. |
 
@@ -65,14 +66,21 @@ The columns are `state` and `limit_pct` (or `tick_vnd`). They use **only** what 
 2. **Visibility.**
    - A rule whose known `public_date` is after `asof` is **invisible**: it leaves no trace in the output.
    - A rule with no established `public_date` gives `UNKNOWN_PUBLIC_DATE`. The exception is the explicit, documented assumption `allow_public_at_effective=True`: a rule in force is displayed on the price board from its effective session.
-3. **`effective_start ≤ t`.** A rule's `effective_end` is honoured **only if the end is knowable at `asof`**, that is, if a successor rule is visible at `asof`, or if the table has no successor. Otherwise the rule continues as known at `asof`. Example from the tests: a change effective 2011-07-01 but public only on 2011-07-08 gives the old value for 2011-07-01 to 2011-07-07 as of those dates. The archival view shows the new value, with `retro_differs = True`.
+3. **`effective_start ≤ t`, and ends are honoured only once the end itself was public.** This is read from the rule's own `end_known_date`; no other row is consulted.
+   - `end_known_date ≤ asof`: the rule has ended for `t > effective_end`.
+   - `end_known_date > asof`: the end is **invisible**, exactly like a rule published after `asof`, and the rule continues as known at `asof`. Example from the tests: an end known on 2011-07-08 leaves the old value in force for 2011-07-01 to 2011-07-07 as of those dates. The archival view shows the new value, with `retro_differs = True`.
+   - End date recorded but `end_known_date` not established: `UNKNOWN_EXPIRY_PUBLIC_DATE` for `t > effective_end` (fail closed). With `allow_public_at_effective=True`, the end counts as public from the session after `effective_end`.
+
+   **Rows are resolved independently.** The previous version (40a0879) used the presence of a later "successor" row in the table to decide whether an end applied. GPT-6 showed that a successor published *after* `asof` could change an earlier action. That cross-row logic is removed, so **adding or removing any row published after `asof`, successors included, cannot change any actionable as-of column**. This is tested with GPT-6's counterexample for limits and ticks, with future successors added to the reference tables at 6–8 cutoffs, and with randomised synthetic tables.
+
+   A row whose own `public_date` is not established never ends another rule and never creates a `CONFLICT`, unless `allow_public_at_effective=True` makes it public at its effective date. It can only appear as `UNKNOWN_PUBLIC_DATE` where nothing better applies.
 4. **Evidence rank ≥ `min_evidence`.** Required; there is no default.
 5. **Conflicts.** If another eligible rule with a different value covers t, the state is `CONFLICT`.
 6. **`continuation_policy`.** Required; there is no default. **Decision P1 is OPEN.**
    - `presume_until_superseded`: the latest rule public at `asof` is presumed in force until a superseding rule is public. Verification records are ignored for the action.
    - `require_confirmation_published_by_asof`: the state is OK only if a confirmation whose `source_published ≤ asof` states that the rule was in force through t (continuity from the rule's start is inferred). Otherwise the state is `UNCONFIRMED_AS_OF`.
 
-Under both policies, **a verification document published after `asof` cannot change the actionable result for `asof`**. The tests check this: a 2021 verification of a 2013 rule is added, extended or removed, and the reference tables lose every confirmation published from 2016 on. Only state `OK` releases a value; other states keep the matched value in `*_candidate`, which is diagnostic.
+Under both policies, **neither a verification document nor a rule document published after `asof` can change the actionable result for `asof`**. The tests check this: a 2021 verification of a 2013 rule is added, extended or removed, and the reference tables lose every confirmation published from 2016 on. Only state `OK` releases a value; other states keep the matched value in `*_candidate`, which is diagnostic.
 
 ### 2b. Retrospective archival view (diagnostic only, never actionable)
 
@@ -238,13 +246,13 @@ Primary documents to obtain:
 | P1 | Continuation policy: presume until superseded vs require a confirmation published by asof (or another rule) | Required argument, no default; both tested. Later verification never feeds the action; it appears only in `retro_*`. |
 | T1 | Tick tolerance form (one tick relative to the reference) vs exact exchange rounding rules | One tick; exact rounding not researched. |
 | S1 | Special sessions (first day, resumption) until dated evidence and dated listing/suspension classification exist | UNKNOWN; `band_check` requires an explicit session type. |
-| U1 | How later stages use `UNCONFIRMED_AS_OF` and `retro_*` | Fail closed; `retro_*` is diagnostic only. |
+| U1 | How later stages use `UNCONFIRMED_AS_OF`, `UNKNOWN_EXPIRY_PUBLIC_DATE` and `retro_*` | Fail closed. **`retro_*` carries future archival knowledge by design and must never become a QA feature or action in PR 5.** |
 
 ## 8. Limitations
 
 - **No primary verification.** Search summaries can misread sources; one misattributed the 15/1 date to HNX only, and decision vs notice numbers differ between brokers.
 - **Inferred continuity.** Continuity between a rule's start and a later confirmation is inferred, not documented session by session.
-- **Rule-end knowability.** It relies on successor rows in the table. A successor with an unknown public date ends its predecessor, which fails closed.
+- **Rule-end knowability.** It relies on each row's `end_known_date`, taken from the replacing rule's contemporaneous publication. Upper bounds are used where the exact date was not retrieved.
 - **Weekdays, not sessions.** Coverage counts are weekdays, not verified trading sessions.
 - **Not covered:** bonds, ETFs, warrants and ex-rights reference rules.
 - **Not yet consumed.** The legacy hard-coded breakpoints remain in archival code.
