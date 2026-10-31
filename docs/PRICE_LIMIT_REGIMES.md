@@ -69,7 +69,9 @@ The columns are `state` and `limit_pct` (or `tick_vnd`). They use **only** what 
 3. **`effective_start ≤ t`, and ends are honoured only once the end itself was public.** This is read from the rule's own `end_known_date`; no other row is consulted.
    - `end_known_date ≤ asof`: the rule has ended for `t > effective_end`.
    - `end_known_date > asof`: the end is **invisible**, exactly like a rule published after `asof`, and the rule continues as known at `asof`. Example from the tests: an end known on 2011-07-08 leaves the old value in force for 2011-07-01 to 2011-07-07 as of those dates. The archival view shows the new value, with `retro_differs = True`.
-   - End date recorded but `end_known_date` not established: `UNKNOWN_EXPIRY_PUBLIC_DATE` for `t > effective_end` (fail closed). With `allow_public_at_effective=True`, the end counts as public from the session after `effective_end`.
+   - End date recorded but `end_known_date` not established: the end is **retrospectively learned expiry metadata**. It is used only in the `retro_*` view. In the actionable view the rule continues as known at `asof`, subject to `continuation_policy`. So adding or removing such an end on an existing row cannot change any actionable as-of column (round-3 fix; the earlier `UNKNOWN_EXPIRY_PUBLIC_DATE` state is removed because its presence or absence itself depended on later metadata).
+   - **Exception, explicit assumption E2:** with `allow_public_at_effective=True`, the end counts as public from the session after `effective_end`. Paired tables then differ after the end, by explicit assumption. A known `end_known_date` always takes precedence over E2.
+   - A rule continuing past an end of unknown publication can coexist with a visible successor. If their values differ, the state is `CONFLICT` (fail closed); neither value is silently chosen.
 
    **Rows are resolved independently.** The previous version (40a0879) used the presence of a later "successor" row in the table to decide whether an end applied. GPT-6 showed that a successor published *after* `asof` could change an earlier action. That cross-row logic is removed, so **adding or removing any row published after `asof`, successors included, cannot change any actionable as-of column**. This is tested with GPT-6's counterexample for limits and ticks, with future successors added to the reference tables at 6–8 cutoffs, and with randomised synthetic tables.
 
@@ -246,13 +248,18 @@ Primary documents to obtain:
 | P1 | Continuation policy: presume until superseded vs require a confirmation published by asof (or another rule) | Required argument, no default; both tested. Later verification never feeds the action; it appears only in `retro_*`. |
 | T1 | Tick tolerance form (one tick relative to the reference) vs exact exchange rounding rules | One tick; exact rounding not researched. |
 | S1 | Special sessions (first day, resumption) until dated evidence and dated listing/suspension classification exist | UNKNOWN; `band_check` requires an explicit session type. |
-| U1 | How later stages use `UNCONFIRMED_AS_OF`, `UNKNOWN_EXPIRY_PUBLIC_DATE` and `retro_*` | Fail closed. **`retro_*` carries future archival knowledge by design and must never become a QA feature or action in PR 5.** |
+| U1 | How later stages use `UNCONFIRMED_AS_OF`, `CONFLICT` and `retro_*` | Fail closed. **`retro_*` carries future archival knowledge by design and must never become a QA feature or action in PR 5.** |
 
 ## 8. Limitations
 
 - **No primary verification.** Search summaries can misread sources; one misattributed the 15/1 date to HNX only, and decision vs notice numbers differ between brokers.
 - **Inferred continuity.** Continuity between a rule's start and a later confirmation is inferred, not documented session by session.
 - **Rule-end knowability.** It relies on each row's `end_known_date`, taken from the replacing rule's contemporaneous publication. Upper bounds are used where the exact date was not retrieved.
+- **Residual uncertainty: rule ends (same-row expiry metadata).** Invariance is tested for one class of edits: inserting or removing an `effective_end` whose `end_known_date` is blank or later than `asof` leaves every actionable column unchanged. Future-row invariance does **not** cover the following, and this is not claimed:
+  - **Erroneous `end_known_date`.** If a researcher later records an `end_known_date` that is wrong (for example, too early), the as-of result changes. Correctness depends on the provenance in `end_known_basis`; the code cannot detect a wrong date.
+  - **Confirmation validation.** Confirmations must lie inside the target's effective window. Inserting an end before an existing confirmation's `confirmed_through` makes the whole table fail validation (`RegimeError`, fail closed). It does not silently change a result.
+  - **Continuing past an unknown end.** If a rule really did end but its end publication date is unknown, `presume_until_superseded` keeps returning the old value until a successor is public. It then returns `CONFLICT`. Under `require_confirmation_published_by_asof`, the state is `UNCONFIRMED_AS_OF` once confirmations run out. Neither policy is approved (P1).
+  - **Reference tables.** Every recorded end in the committed tables has an `end_known_date`, so this rule does not affect current coverage.
 - **Weekdays, not sessions.** Coverage counts are weekdays, not verified trading sessions.
 - **Not covered:** bonds, ETFs, warrants and ex-rights reference rules.
 - **Not yet consumed.** The legacy hard-coded breakpoints remain in archival code.

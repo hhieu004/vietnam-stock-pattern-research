@@ -59,8 +59,8 @@ def syn_limits(rows, confs=()):
                                      pd.DataFrame(cf, columns=PL.CONFIRMATION_COLUMNS))
 
 
-def syn_tick_rows(rows):
-    """SYNTHETIC tick table from partial dicts."""
+def syn_tick_rows(rows, confs=()):
+    """SYNTHETIC tick table (+ confirmations) from partial dicts."""
     base = {"instrument_category": "equity", "price_from_vnd": "0", "price_to_vnd": "", "effective_end": "",
             "public_date": "", "public_date_basis": "", "end_known_date": "", "end_known_basis": "",
             "document_ref": "SYNTHETIC", "source_urls": "synthetic://test", "evidence_status": "SECONDARY_CONTEMPORANEOUS",
@@ -71,7 +71,10 @@ def syn_tick_rows(rows):
         x["public_date_basis"] = x["public_date_basis"] or ("synthetic" if x["public_date"] else "")
         x["end_known_basis"] = x["end_known_basis"] or ("synthetic" if x["end_known_date"] else "")
         out.append(x)
-    return PL.validate_tick_regimes(pd.DataFrame(out)[PL.TICK_COLUMNS])
+    cbase = {"target_kind": "ticks", "source_published_basis": "synthetic", "source_ref": "SYNTHETIC",
+             "source_urls": "synthetic://test", "evidence_status": "SECONDARY_CONTEMPORANEOUS", "notes": ""}
+    cf = [{**cbase, "confirmation_id": f"SYN-TC{i}", **c} for i, c in enumerate(confs)]
+    return PL.validate_tick_regimes(pd.DataFrame(out)[PL.TICK_COLUMNS], pd.DataFrame(cf, columns=PL.CONFIRMATION_COLUMNS))
 
 
 def syn_ticks(tick_vnd=100.0, start="2009-01-02"):
@@ -177,7 +180,10 @@ def test_publication_following_effective_date():
     r2 = LK(t, "HOSE", D("2011-07-04"), allow_public_at_effective=True)
     assert r2.limit_pct.iloc[0] == 5                                    # the flag never overrides a known public date
     u = LK(_pub_after(end_known=""), "HOSE", D("2011-07-01", "2011-07-08"))
-    assert list(u.state) == ["UNKNOWN_EXPIRY_PUBLIC_DATE", "OK"] and u.limit_pct.iloc[1] == 6   # end publicity unknown
+    # end of unknown publication is retrospective-only: the old rule continues as known; once the differing
+    # successor is public, both are eligible -> CONFLICT (fail closed). The archival view honours the end.
+    assert list(u.state) == ["OK", "CONFLICT"] and u.limit_pct.iloc[0] == 5 and np.isnan(u.limit_pct.iloc[1])
+    assert list(u.retro_limit_pct) == [6, 6]
 
 
 def test_missing_public_date_is_unknown_unless_assumption_is_explicit():
@@ -476,7 +482,7 @@ NEW_FUTURE = {"regime_id": "SYN-NEW", "venue": "HOSE", "limit_pct": "7", "effect
 
 
 @pytest.mark.parametrize("policy", [PA, PB])
-@pytest.mark.parametrize("end_known,expect", [("", "UNKNOWN_EXPIRY_PUBLIC_DATE"), ("2010-06-20", "UNKNOWN_NO_RULE"),
+@pytest.mark.parametrize("end_known,expect", [("", "OK"), ("2010-06-20", "UNKNOWN_NO_RULE"),
                                               ("2010-07-20", "OK")])
 def test_gpt6_counterexample_future_successor_limits(policy, end_known, expect):
     """GPT-6 counterexample: TABLE A = old rule only; TABLE B = A + a successor published 2010-08-02. Evaluated on
@@ -494,7 +500,7 @@ def test_gpt6_counterexample_future_successor_limits(policy, end_known, expect):
 
 
 @pytest.mark.parametrize("policy", [PA, PB])
-@pytest.mark.parametrize("end_known,expect", [("", "UNKNOWN_EXPIRY_PUBLIC_DATE"), ("2010-06-20", "UNKNOWN_NO_RULE"),
+@pytest.mark.parametrize("end_known,expect", [("", "OK"), ("2010-06-20", "UNKNOWN_NO_RULE"),
                                               ("2010-07-20", "OK")])
 def test_gpt6_counterexample_future_successor_ticks(policy, end_known, expect):
     old = {"tick_id": "SYN-T-OLD", "venue": "HOSE", "tick_vnd": "100", "effective_start": "2010-01-04",
@@ -508,6 +514,113 @@ def test_gpt6_counterexample_future_successor_ticks(policy, end_known, expect):
     assert_frame_equal(a[cols], b[cols])
     if policy == PA:
         assert a.state.iloc[0] == expect
+
+
+# ---------------------------------------------------------------- review round 3: same-row expiry metadata
+
+ASOF_ONLY = lambda df: df[[c for c in df.columns if not c.startswith("retro_")]]  # noqa: E731  full actionable frame
+SAME = {"venue": "HOSE", "effective_start": "2010-01-04", "public_date": "2010-01-04"}
+DAYS = pd.bdate_range("2010-01-04", "2010-12-31")
+SAME_CONFS = [{"target_id": "SYN-SAME", "confirmed_through": "2010-03-31", "source_published": "2010-01-04"},
+              {"target_id": "SYN-SAME", "confirmed_through": "2010-06-30", "source_published": "2010-05-03"}]
+EXPIRY_VARIANTS = {"open_ended": {"effective_end": "", "end_known_date": ""},
+                   "end_unknown_publication": {"effective_end": "2010-06-30", "end_known_date": ""},
+                   "end_known_after_window": {"effective_end": "2010-06-30", "end_known_date": "2011-03-01"}}
+
+
+def _same_lim(variant):
+    return syn_limits([{**SAME, "regime_id": "SYN-SAME", "limit_pct": "5", **EXPIRY_VARIANTS[variant]}], SAME_CONFS)
+
+
+def _same_tick(variant):
+    return syn_tick_rows([{**SAME, "tick_id": "SYN-SAME", "tick_vnd": "100", **EXPIRY_VARIANTS[variant]}], SAME_CONFS)
+
+
+def _lt(table, dates, policy, asof=None, **kw):
+    return PL.lookup_ticks(table, "HOSE", dates, [20_000] * len(dates), min_evidence=EV, continuation_policy=policy,
+                           asof=asof, **kw)
+
+
+@pytest.mark.parametrize("policy", [PA, PB])
+@pytest.mark.parametrize("variant", ["end_unknown_publication", "end_known_after_window"])
+def test_gpt6_same_row_expiry_insertion_removal_limits(policy, variant):
+    """GPT-6 round-3 counterexample. TABLE A: open-ended rule. TABLE B: the SAME row with a retrospectively recorded
+    effective_end (end_known_date blank, or later than every asof queried). Every actionable as-of column (all non-retro
+    columns, incl. asof_confirmed_through) must be identical for every session and asof in 2010; only retro_* may
+    differ. Inserting and removing the end are the same pair read in both directions."""
+    a, b = _same_lim("open_ended"), _same_lim(variant)
+    for asof in (None, "2010-12-31", "2010-07-15"):
+        dates = DAYS if asof != "2010-07-15" else DAYS[DAYS <= "2010-07-15"]
+        ra, rb = LK(a, "HOSE", dates, policy=policy, asof=asof), LK(b, "HOSE", dates, policy=policy, asof=asof)
+        assert_frame_equal(ASOF_ONLY(ra), ASOF_ONLY(rb))                 # insertion A->B and removal B->A
+        after = (dates > "2010-06-30")
+        assert (rb.retro_state[after] == "RETRO_UNKNOWN_NO_RULE").all()  # archival view honours the end
+        assert (ra.retro_state[after] != "RETRO_UNKNOWN_NO_RULE").all()
+    r = LK(b, "HOSE", D("2010-07-15"), policy=policy)
+    assert r.state.iloc[0] == ("OK" if policy == PA else "UNCONFIRMED_AS_OF")
+    if policy == PA:
+        assert r.limit_pct.iloc[0] == 5
+
+
+@pytest.mark.parametrize("policy", [PA, PB])
+@pytest.mark.parametrize("variant", ["end_unknown_publication", "end_known_after_window"])
+def test_gpt6_same_row_expiry_insertion_removal_ticks(policy, variant):
+    a, b = _same_tick("open_ended"), _same_tick(variant)
+    for asof in (None, "2010-12-31"):
+        ra, rb = _lt(a, DAYS, policy, asof), _lt(b, DAYS, policy, asof)
+        assert_frame_equal(ASOF_ONLY(ra), ASOF_ONLY(rb))
+        assert (rb.retro_state[DAYS > "2010-06-30"] == "RETRO_UNKNOWN_NO_RULE").all()
+    assert _lt(b, D("2010-07-15"), policy).state.iloc[0] == ("OK" if policy == PA else "UNCONFIRMED_AS_OF")
+
+
+@pytest.mark.parametrize("policy", [PA, PB])
+@pytest.mark.parametrize("c", ["2010-08-31", "2011-02-28"])
+def test_future_known_expiration_full_frame_invariant(policy, c):
+    """end_known_date > cutoff: for every session and asof <= cutoff, the FULL actionable frame equals the open-ended
+    table, for limits and ticks, and also with allow_public_at_effective=True (a known end_known_date takes precedence
+    over the E2 assumption). From end_known_date on, the end is honoured."""
+    a_l, b_l = _same_lim("open_ended"), _same_lim("end_known_after_window")
+    a_t, b_t = _same_tick("open_ended"), _same_tick("end_known_after_window")
+    dates = DAYS[DAYS <= c]
+    for kw in ({}, {"allow_public_at_effective": True}):
+        assert_frame_equal(ASOF_ONLY(LK(a_l, "HOSE", dates, policy=policy, **kw)),
+                           ASOF_ONLY(LK(b_l, "HOSE", dates, policy=policy, **kw)))
+        assert_frame_equal(ASOF_ONLY(LK(a_l, "HOSE", dates, policy=policy, asof=c, **kw)),
+                           ASOF_ONLY(LK(b_l, "HOSE", dates, policy=policy, asof=c, **kw)))
+        assert_frame_equal(ASOF_ONLY(_lt(a_t, dates, policy, None, **kw)), ASOF_ONLY(_lt(b_t, dates, policy, None, **kw)))
+        assert_frame_equal(ASOF_ONLY(_lt(a_t, dates, policy, c, **kw)), ASOF_ONLY(_lt(b_t, dates, policy, c, **kw)))
+    known = LK(b_l, "HOSE", D("2010-07-15", "2010-07-15"), policy=policy, asof=D("2011-02-28", "2011-03-01"))
+    assert list(known.state)[1] == "UNKNOWN_NO_RULE"                       # end public on 2011-03-01: honoured
+    assert _lt(b_t, D("2010-07-15"), policy, "2011-03-01").state.iloc[0] == "UNKNOWN_NO_RULE"
+
+
+def test_e2_assumption_is_the_only_documented_exception():
+    """With the explicit (open, E2) assumption allow_public_at_effective=True, an end of unknown publication counts as
+    public from the session after effective_end, so A and B differ after the end by assumption, not silently."""
+    a, b = _same_lim("open_ended"), _same_lim("end_unknown_publication")
+    ra = LK(a, "HOSE", D("2010-06-30", "2010-07-01"), allow_public_at_effective=True)
+    rb = LK(b, "HOSE", D("2010-06-30", "2010-07-01"), allow_public_at_effective=True)
+    assert list(ra.state) == ["OK", "OK"] and list(rb.state) == ["OK", "UNKNOWN_NO_RULE"]
+    tb = _lt(_same_tick("end_unknown_publication"), D("2010-07-01"), PA, None, allow_public_at_effective=True)
+    assert tb.state.iloc[0] == "UNKNOWN_NO_RULE"
+
+
+@pytest.mark.parametrize("policy", [PA, PB])
+def test_unknown_publication_end_with_visible_successor_is_conflict(policy):
+    """The old rule continues past an end of unknown publication; once a successor with a different value is public,
+    both are eligible -> CONFLICT (never silently the new value, never silently the old one)."""
+    old = {**OLD, "end_known_date": ""}
+    new = {**NEW_FUTURE, "effective_start": "2010-07-01", "public_date": "2010-06-25"}
+    confs = [{"target_id": "SYN-OLD", "confirmed_through": "2010-06-30", "source_published": "2010-01-04"}]
+    r = LK(syn_limits([old, new], confs), "HOSE", D("2010-06-30", "2010-07-01", "2010-09-01"), policy=policy)
+    assert list(r.state) == ["OK", "CONFLICT", "CONFLICT"] and list(r.retro_limit_pct) == [5, 7, 7]
+    told = {"tick_id": "SYN-T-OLD", "venue": "HOSE", "tick_vnd": "100", "effective_start": "2010-01-04",
+            "effective_end": "2010-06-30", "public_date": "2010-01-04"}
+    tnew = {"tick_id": "SYN-T-NEW", "venue": "HOSE", "tick_vnd": "10", "effective_start": "2010-07-01",
+            "public_date": "2010-06-25"}
+    tc = [{"target_id": "SYN-T-OLD", "confirmed_through": "2010-06-30", "source_published": "2010-01-04"}]
+    rt = _lt(syn_tick_rows([told, tnew], tc), D("2010-06-30", "2010-07-01"), policy)
+    assert list(rt.state) == ["OK", "CONFLICT"]
 
 
 def test_randomised_future_metadata_invariance():

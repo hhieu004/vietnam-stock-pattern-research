@@ -16,11 +16,14 @@ Two separate outputs per query (session t evaluated at `asof`, default t):
      (explicit, documented assumption: a rule in force is displayed on the price board from its effective session);
    * effective_start <= t; the row's effective_end is honoured only if the END itself was public by asof
      (end_known_date <= asof, from the row's own provenance). An end published after asof is invisible, exactly like
-     a rule published after asof: the rule continues as known at asof. A recorded end whose public date is not
-     established gives UNKNOWN_EXPIRY_PUBLIC_DATE for t > effective_end (fail closed), unless
-     allow_public_at_effective=True (then the end counts as public from the session after effective_end). Rows are
-     resolved independently: no row's presence (e.g. a later successor) changes how another row is read, so adding or
-     removing any row published after asof cannot change an as-of result;
+     a rule published after asof: the rule continues as known at asof. A recorded end WITHOUT an established
+     end_known_date is retrospectively learned expiry metadata: it is used only in the retro_* view, never in the
+     as-of action (the rule continues as known, subject to continuation_policy), so adding or removing such an end
+     on an existing row cannot change an actionable result. Exception (explicit assumption E2):
+     allow_public_at_effective=True treats it as public from the session after effective_end. Rows are resolved
+     independently: no row's presence (e.g. a later successor) changes how another row is read, so adding or removing
+     any row published after asof cannot change an as-of result. A rule continuing past an end of unknown publication
+     can coexist with a visible successor; differing values then give CONFLICT (fail closed);
    * evidence_status >= `min_evidence` (required; no default);
    * no other eligible row with a different value covers t (CONFLICT);
    * `continuation_policy` (required; no default; decision P1 is OPEN) says how continuation is treated:
@@ -56,12 +59,11 @@ UNKNOWN_VENUE = "UNKNOWN_VENUE"
 UNKNOWN_NO_RULE = "UNKNOWN_NO_RULE"
 UNKNOWN_EVIDENCE = "UNKNOWN_EVIDENCE_BELOW_MIN"
 UNKNOWN_PUBLIC_DATE = "UNKNOWN_PUBLIC_DATE"
-UNKNOWN_EXPIRY_PUBLIC_DATE = "UNKNOWN_EXPIRY_PUBLIC_DATE"
 UNCONFIRMED_AS_OF = "UNCONFIRMED_AS_OF"
 CONFLICT = "CONFLICT"
 UNKNOWN_SESSION_TYPE = "UNKNOWN_SESSION_TYPE"
-STATES = (OK, UNKNOWN_VENUE, UNKNOWN_NO_RULE, UNKNOWN_EVIDENCE, UNKNOWN_PUBLIC_DATE, UNKNOWN_EXPIRY_PUBLIC_DATE,
-          UNCONFIRMED_AS_OF, CONFLICT, UNKNOWN_SESSION_TYPE)
+STATES = (OK, UNKNOWN_VENUE, UNKNOWN_NO_RULE, UNKNOWN_EVIDENCE, UNKNOWN_PUBLIC_DATE, UNCONFIRMED_AS_OF, CONFLICT,
+          UNKNOWN_SESSION_TYPE)
 RETRO_ASOF = np.datetime64("2200-01-01", "ns")      # "everything known" for the archival view
 
 LIMIT_COLUMNS = ["regime_id", "venue", "instrument_category", "session_type", "limit_pct", "effective_start",
@@ -213,7 +215,6 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
     cand = np.full(n, np.nan)
     rid = np.full(n, "", dtype=object)
     ev = np.full(n, "", dtype=object)
-    why = np.full(n, "", dtype=object)                 # reason for stage 1 (public date or expiry public date)
     conf_thr = np.full(n, np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
     best = np.full(n, -1)                  # 0 matched, 1 evidence ok, 2 public ok, 3 confirmation/policy ok
     n_el = np.zeros(n, int)
@@ -228,7 +229,6 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
             m &= extra_mask(r)
         if pd.notna(r.public_date):
             m &= a >= r.public_date.to_datetime64()          # published after asof: invisible
-        expiry_unknown = np.zeros(n, bool)
         if pd.notna(r.effective_end):
             after = d > r.effective_end.to_datetime64()
             if retro:
@@ -238,8 +238,7 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
             elif allow_pub:
                 ended = after & (a > r.effective_end.to_datetime64())
             else:
-                ended = np.zeros(n, bool)
-                expiry_unknown = after                            # end recorded, its public date not established
+                ended = np.zeros(n, bool)          # end of unknown publication: retrospective-only (retro_* view)
             m &= ~ended
         if not m.any():
             continue
@@ -250,7 +249,6 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
             p_ok = a >= r.effective_start.to_datetime64()
         else:
             p_ok = np.zeros(n, bool)
-        p_ok = p_ok & ~expiry_unknown
         cr = conf[(conf.target_id == r.iloc[0]) & (conf.evidence_rank >= rank)]
         thr = np.full(n, np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
         for c in cr.itertuples():
@@ -262,13 +260,12 @@ def _resolve(table: RegimeTable, rows_mask, venue, d, a, rank, allow_pub, value_
         stage = np.where(p_ok, np.where(c_ok, 3, 2), 1) if e_ok else np.zeros(n, int)
         upd = m & (stage > best)
         cand[upd], rid[upd], ev[upd], best[upd], conf_thr[upd] = r[value_col], r.iloc[0], r.evidence_status, stage[upd], thr[upd]
-        why[upd] = np.where(expiry_unknown[upd], UNKNOWN_EXPIRY_PUBLIC_DATE, UNKNOWN_PUBLIC_DATE)
         elig = m & e_ok & p_ok
         conflict |= elig & (n_el > 0) & ~np.isclose(el_val, r[value_col])
         el_val[elig & (n_el == 0)] = r[value_col]
         n_el += elig
     st = np.select([best == 0, best == 1, best == 2, best == 3],
-                   [UNKNOWN_EVIDENCE, why, UNCONFIRMED_AS_OF, OK], default=UNKNOWN_NO_RULE).astype(object)
+                   [UNKNOWN_EVIDENCE, UNKNOWN_PUBLIC_DATE, UNCONFIRMED_AS_OF, OK], default=UNKNOWN_NO_RULE).astype(object)
     st = np.where(conflict, CONFLICT, st)
     st = np.where(vok, st, UNKNOWN_VENUE)
     val = np.where(st == OK, cand, np.nan)

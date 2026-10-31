@@ -134,6 +134,43 @@ Rule ends are now honoured only when knowable at `asof`. As a result, under `pre
 
 **Rerun:** **362 passed, 4 skipped** (268 + 94).
 
+### PR 3 review corrections, round 3 (GPT-6 re-review of 7430058)
+
+**Remaining issue: retrospective expiry metadata on an existing rule changed an earlier as-of decision.**
+- GPT-6's paired-table counterexample was reproduced exactly:
+  - TABLE A is an open-ended HOSE ±5% rule, effective and published 2010-01-04. It gives `OK 5%` on 2010-07-15.
+  - TABLE B is the same row with `effective_end` = 2010-06-30 and a blank `end_known_date`. It gave `UNKNOWN_EXPIRY_PUBLIC_DATE`.
+
+**Fix:**
+- An `effective_end` without an established `end_known_date` is now retrospectively learned expiry metadata. It is honoured only in the `retro_*` view.
+- In the actionable view, the rule continues as known at `asof`, subject to `continuation_policy`.
+- The state `UNKNOWN_EXPIRY_PUBLIC_DATE` is removed.
+- Ends with an `end_known_date` are unchanged: they are honoured only from that date.
+- **Documented exceptions:**
+  - With the explicit E2 assumption `allow_public_at_effective=True`, the end counts as public from the session after `effective_end`.
+  - A continuing rule plus a visible successor with a different value gives `CONFLICT` (fail closed).
+- The reference tables and coverage report are unchanged, because every recorded end has an `end_known_date`.
+- Residual uncertainty is documented in `docs/PRICE_LIMIT_REGIMES.md` §8.
+
+**New and updated synthetic tests:**
+- Exact paired-table insertion/removal of same-row expiry metadata, for limits and ticks, under both continuation policies. Two variants are covered: a blank `end_known_date`, and an `end_known_date` later than every `asof`. Each case compares the full actionable frame (every non-`retro_*` column, including `asof_confirmed_through`) over all 2010 sessions, at the default and fixed `asof`. It also checks that `retro_*` honours the end.
+- For `end_known_date` > cutoff (two cutoffs), the full actionable frame is invariant for limits and ticks, under both policies, with and without E2. The end is honoured from `end_known_date`.
+- The E2 exception is tested explicitly.
+- Unknown-publication end plus a visible successor gives `CONFLICT` (limits and ticks, both policies).
+- `syn_tick_rows` now accepts synthetic confirmations.
+- Three earlier expectations were updated from `UNKNOWN_EXPIRY_PUBLIC_DATE`:
+  - `test_publication_following_effective_date` now expects `OK 5`, then `CONFLICT`;
+  - the blank-`end_known` case in the two future-successor counterexample tests now expects `OK`.
+
+**Mutation check (manual, scratch copy):** each fault fails between 5 and 17 of the 28 selected tests:
+- an unknown-publication end treated as ended;
+- `end_known_date` ignored;
+- E2 overriding a known `end_known_date`;
+- the round-2 fail-closed behaviour restored (unknown end blocks the action);
+- `retro_*` ignoring ends.
+
+**Rerun:** **377 passed, 4 skipped** (268 + 109).
+
 ## PR 2 — point-in-time calibration, calendar and batch-error detection (2026-10-31)
 
 Scope approved by the user after PR 1 was merged (`a0b7fa4`). It uses synthetic data only.
