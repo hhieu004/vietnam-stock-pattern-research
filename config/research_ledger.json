@@ -59,7 +59,14 @@
    "findings": ["without a dated corporate-action calendar the event TYPE and total return are not identifiable from reference prices; only a reference-implied continuity convention is available (open decision C1)"],
    "open_decisions": ["C1 unexplained reference discontinuity policy", "C2 reference tolerance", "C3 dated per-venue reference convention", "C4 combined-event formulas", "C5 total-return conventions", "C6 corporate-action evidence source", "C7 evidence-only factors across gaps", "E1 minimum evidence"],
    "not_changed": ["legacy hoseqa/adjustment.py and the hosefeat/obs.py global adj_events dependency (byte-identical)", "PR 2/3 modules", "membership", "D4/A1", "closed hypotheses"],
-   "tests": "no hypothesis test; synthetic tests only (tests/test_pit_corporate_actions.py)"}
+   "tests": "no hypothesis test; synthetic tests only (tests/test_pit_corporate_actions.py)"},
+  {"id": "P3A.1-R4a", "date": "2026-11-02", "kind": "PR 4 remediation after ASTRA NO-GO on 09ea70a (GPT-6 concurred)",
+   "data": "synthetic only (2014-2016 dates); no market data, no CafeF adjusted_close, no real corporate-action documents or rights rules",
+   "decisions": ["REF_UNINFORMATIVE resolvable only as sole flag; all return components require a verified link", "reconstruct_series recomputes adjacency and verifies classified predecessors (fail closed on row loss/revision)", "upstream provenance validated, never overwritten; input_vintage required; PIT conditional on input vintages", "event-table membership vintage-local; table(t) equals the as-of-t projection of later tables", "Asia/Ho_Chi_Minh decision clock; date-only evidence usable from the next session", "combined-event formulas and rights adjustments disabled unless verified (rights: dated venue rule table, none committed)", "document_id/action_id with dated supersession; ambiguous multiplicity fails closed", "gross entitlement return, hypothetical reinvested index and cash-retaining account separated; no total-shareholder-return label", "assumed vs verified absence of entitlements (policy C8)"],
+   "findings": ["all ASTRA F1-F5 and economic counterexamples reproduced on 09ea70a before the fix (synthetic)"],
+   "open_decisions": ["C1", "C2", "C3", "C4 (disabled)", "C5", "C6", "C7", "C8 entitlement absence", "C9 decision instant", "E1", "rights rules"],
+   "not_changed": ["legacy modules (byte-identical)", "closed hypotheses", "PR 2/3 modules"],
+   "tests": "no hypothesis test; synthetic tests only"}
  ],
  "multiple_testing_ledger": {
   "primary_tests_failed": ["P2B q10 leader", "P2D H2C-1"],

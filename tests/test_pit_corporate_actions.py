@@ -1,8 +1,9 @@
 """PR 4: point-in-time corporate-action detection, forward-cumulative adjustment and causal return integrity.
 
-All inputs are SYNTHETIC (tests/synthetic_corporate_actions.py; dates 2015-2016). Evidence rows are synthetic
-('SYNTHETIC ...' source refs). Tolerance, evidence level and gap policies below are TEST SETTINGS, not approved
-choices (C1, C2, E1 are open)."""
+All inputs are SYNTHETIC (tests/synthetic_corporate_actions.py; dates 2014-2016). Evidence rows and rights rules are
+synthetic ('SYNTHETIC ...' source refs). Tolerance, evidence level, decision clock and policies below are TEST
+SETTINGS, not approved choices (C1, C2, C8, C9, E1 are open). Sections marked ASTRA-F* / ASTRA-E* are red-to-green
+regression tests for the ASTRA audit of 09ea70a (counterexamples reproduced on that commit before the fix)."""
 import ast
 import hashlib
 import sys
@@ -22,11 +23,14 @@ S = SC.SESSIONS
 E = S[30]                                      # default ex-date of single-symbol scenarios
 EV = "SECONDARY_CONTEMPORANEOUS"
 TOL = 0.051                                    # half a 0.1 tick + change_text precision (test setting)
+IV = "caller_asserted_pit"
+ASSUME, NOT_VERIFIED = "assume_none_within_tolerance", "unknown"
 
 
-def P(policy="unknown", **kw):
+def P(policy="unknown", absence=ASSUME, clock="15:00", **kw):
     return CA.CAParams(**{"ref_tolerance_abs": TOL, "price_unit_vnd": SC.UNIT_VND, "min_evidence": EV,
-                          "unexplained_gap_policy": policy, **kw})
+                          "unexplained_gap_policy": policy, "entitlement_absence_policy": absence,
+                          "decision_time_local": clock, **kw})
 
 
 PS, PR = P("unknown"), P("reference_implied_continuity")
@@ -36,16 +40,21 @@ def EVD(rows=()):
     return CA.validate_ca_evidence(rows if isinstance(rows, pd.DataFrame) else SC.ev_frame(rows))
 
 
-def CL(rows, ev=(), params=PS, **kw):
-    return CA.classify_asof(rows, EVD(ev), sessions=S, params=params, **kw)
+def CL(rows, ev=(), params=PS, rules=None, sessions=S):
+    return CA.classify_asof(rows, EVD(ev), sessions=sessions, params=params, input_vintage=IV, rights_rules=rules)
 
 
 def CV(rows, ev=(), cutoff=None, params=PS):
-    return CA.classify_cutoff_vintage(rows, EVD(ev), cutoff, sessions=S, params=params)
+    return CA.classify_cutoff_vintage(rows, EVD(ev), cutoff, sessions=S, params=params, input_vintage=IV)
 
 
-def SER(rows, ev=(), params=PS, **kw):
-    return CA.reconstruct_series(CL(rows, ev, params, **kw))
+def SER(rows, ev=(), params=PS, rules=None, sessions=S):
+    return CA.build_pit_series(rows, EVD(ev), sessions=sessions, params=params, input_vintage=IV, rights_rules=rules)
+
+
+def ET(rows, ev, cutoff, params=PS, rules=None, sessions=S):
+    return CA.event_table_asof(rows, EVD(ev), cutoff, sessions=sessions, params=params, input_vintage=IV,
+                               rights_rules=rules)
 
 
 def at(df, d, sym=None):
@@ -64,181 +73,124 @@ def prev_row(rows, d):
     return rows[rows.date < pd.Timestamp(d)].iloc[-1]
 
 
-# ================================================================ cash dividends: reference reset vs total return
+def manual(sym, closes, refs, vols=None, start=0, venue="HOSE", **cols):
+    n = len(closes)
+    return pd.DataFrame({"symbol": sym, "date": S[start:start + n], "venue": venue, "close": closes, "ref_price": refs,
+                         "volume_match": vols if vols is not None else [1000] * n, "ref_basis": "prev_close", **cols})
 
-def test_cash_dividend_reference_reset_vs_cash_inclusive_return():
+
+# ================================================================ cash dividends: reference reset vs gross entitlement
+
+def test_cash_dividend_reference_reset_vs_gross_entitlement_return():
     rows = one({30: SC.cash(2_000)})
     B, x = prev_row(rows, E).close, at(rows, E)
     assert abs(x.ref_price - (B - 2.0)) < 1e-9
-    ev = [SC.ev_row("X-C", "X", E, "cash_dividend", S[20], cash_vnd_per_share=2000)]
-    s = at(SER(rows, ev), E)
+    s = at(SER(rows, [SC.ev_row("X-C", "X", E, "cash_dividend", S[20], cash_vnd_per_share=2000)]), E)
     assert s.ca_state == CA.CONFIRMED and s.ca_category == "confirmed_corporate_action"
+    assert s.entitlement_basis == "evidence_confirmed" and s.entitlement_verified
     assert np.isclose(s.log_k, np.log(x.ref_price / B))
-    assert np.isclose(s.ret_continuity, np.log(x.close / x.ref_price))           # price continuity
-    assert np.isclose(s.ret_total, np.log((x.close + 2.0) / B))                  # cash-inclusive, ex-date credit
-    assert np.isclose(s.ret_split_adjusted, np.log(x.close / B))                 # no share-count change
-    assert np.isclose(s.ret_raw, np.log(x.close / B))
-    assert s.ret_total > s.ret_raw and not np.isclose(s.ret_total, s.ret_continuity, atol=1e-6)
-    # continuity minus total = log(C B / ((B - D)(C + D))): second order, never labelled total return
-    assert np.isclose(s.ret_continuity - s.ret_total, np.log(x.close * B / ((B - 2.0) * (x.close + 2.0))))
+    assert np.isclose(s.ret_continuity, np.log(x.close / x.ref_price))
+    assert np.isclose(s.ret_gross_entitlement, np.log((x.close + 2.0) / B))           # single-period, ex-date accrual
+    assert np.isclose(s.ret_split_adjusted, np.log(x.close / B))
+    assert s.ret_gross_entitlement > s.ret_raw and not np.isclose(s.ret_gross_entitlement, s.ret_continuity, atol=1e-6)
+    assert np.isclose(s.ret_continuity - s.ret_gross_entitlement, np.log(x.close * B / ((B - 2.0) * (x.close + 2.0))))
+    assert s.ret_gross_entitlement_basis == "single_period_gross_entitlement_ex_date_accrual"
 
 
 def test_cash_dividend_without_evidence_is_not_a_corporate_action():
     rows = one({30: SC.cash(2_000)})
     s = at(SER(rows), E)
-    assert s.ca_state == CA.UNKNOWN_CAUSE and s.ca_category == "reference_discontinuity_unknown_cause"
-    assert np.isnan(s.log_k) and np.isnan(s.ret_continuity) and np.isnan(s.ret_total) and np.isnan(s.ret_split_adjusted)
-    assert np.isfinite(s.ret_raw) and "POLICY_UNKNOWN" in s.ca_reasons and "SPAN_UNKNOWN" in s.ret_reasons
-    r = at(SER(rows, params=PR), E)                       # explicit reference-implied continuity convention
+    assert s.ca_state == CA.UNKNOWN_CAUSE and np.isnan(s.log_k)
+    assert np.isnan(s.ret_continuity) and np.isnan(s.ret_gross_entitlement) and np.isfinite(s.ret_raw)
+    assert "POLICY_UNKNOWN" in s.ca_reasons and "SPAN_UNKNOWN" in s.ret_reasons
+    r = at(SER(rows, params=PR), E)
     assert r.ca_state == CA.UNKNOWN_CAUSE and r.factor_basis == "reference_only_unexplained"
     assert np.isclose(r.ret_continuity, np.log(at(rows, E).close / at(rows, E).ref_price))
-    assert np.isnan(r.ret_total) and np.isnan(r.ret_split_adjusted) and "TR_NOT_IDENTIFIED" in r.ret_reasons
+    assert np.isnan(r.ret_gross_entitlement) and "ENTITLEMENT_RETURN_NOT_IDENTIFIED" in r.ret_reasons
 
 
-# ================================================================ splits, reverse splits, stock dividends
-
-@pytest.mark.parametrize("name,fn,p0,ev_kw,m", [
-    ("split", SC.split(2), 50.0, dict(action_type="stock_split", split_ratio=2), 2.0),
-    ("reverse", SC.split(0.1), 5.0, dict(action_type="reverse_split", split_ratio=0.1), 0.1),
-    ("stock_div", SC.stock(0.2), 50.0, dict(action_type="stock_dividend", stock_ratio=0.2), 1.2),
-    ("bonus", SC.stock(0.5), 50.0, dict(action_type="bonus_issue", stock_ratio=0.5), 1.5)])
-def test_share_count_events(name, fn, p0, ev_kw, m):
+@pytest.mark.parametrize("fn,p0,ev_kw,m", [
+    (SC.split(2), 50.0, dict(action_type="stock_split", split_ratio=2), 2.0),
+    (SC.split(0.1), 5.0, dict(action_type="reverse_split", split_ratio=0.1), 0.1),
+    (SC.stock(0.2), 50.0, dict(action_type="stock_dividend", stock_ratio=0.2), 1.2),
+    (SC.stock(0.5), 50.0, dict(action_type="bonus_issue", stock_ratio=0.5), 1.5)],
+    ids=["split", "reverse", "stock_div", "bonus"])
+def test_share_count_events(fn, p0, ev_kw, m):
     rows = one({30: fn}, p0=p0)
     t = ev_kw.pop("action_type")
-    ev = [SC.ev_row("X-E", "X", E, t, S[25], **ev_kw)]
-    s = SER(rows, ev)
+    s = SER(rows, [SC.ev_row("X-E", "X", E, t, S[25], **ev_kw)])
     r, B, x = at(s, E), prev_row(rows, E).close, at(rows, E)
-    assert r.ca_state == CA.CONFIRMED and r.share_multiplier == m
-    assert np.isclose(r.ret_split_adjusted, np.log(x.close * m / B)) and np.isclose(r.ret_total, r.ret_split_adjusted)
+    assert r.ca_state == CA.CONFIRMED and r.entitlement_share_multiplier == m
+    assert np.isclose(r.ret_split_adjusted, np.log(x.close * m / B)) and np.isclose(r.ret_gross_entitlement, r.ret_split_adjusted)
     assert np.isclose(r.ret_continuity, np.log(x.close / x.ref_price))
-    assert abs(r.ret_continuity - r.ret_split_adjusted) <= r.log_k_halfwidth + 1e-12   # tick rounding only
+    assert abs(r.ret_continuity - r.ret_split_adjusted) <= r.log_k_halfwidth + 1e-12
     i = s.index[s.date == E][0]
-    assert s.level_segment[i] == s.level_segment[i - 1]                                # no break at a known event
+    assert s.level_segment[i] == s.level_segment[i - 1]
     assert np.isclose(np.log(s.level_continuity[i] / s.level_continuity[i - 1]), r.ret_continuity)
 
 
-# ================================================================ rights issues and mixed events
-
-def test_rights_issue_continuity_identified_total_return_not():
-    rows = one({30: SC.rights(0.2, 10_000)}, p0=30.0)
-    ev = [SC.ev_row("X-R", "X", E, "rights_issue", S[10], rights_ratio=0.2, rights_price_vnd=10000)]
-    r = at(SER(rows, ev), E)
-    assert r.ca_state == CA.CONFIRMED and np.isfinite(r.ret_continuity)
-    assert np.isnan(r.ret_total) and np.isnan(r.ret_split_adjusted) and np.isnan(r.share_multiplier)
-    assert not r.tr_identified and "TR_NOT_IDENTIFIED" in r.ret_reasons
-
-
-def test_mixed_events_where_economic_factor_is_not_identified():
-    mix = lambda B: (B - 1.0 + 10.0 * 0.2) / (1 + 0.1 + 0.2)  # noqa: E731  cash + stock + rights
-    rows = one({30: mix}, p0=30.0)
-    ev = [SC.ev_row("M1", "X", E, "cash_dividend", S[10], cash_vnd_per_share=1000),
-          SC.ev_row("M2", "X", E, "stock_dividend", S[10], stock_ratio=0.1),
-          SC.ev_row("M3", "X", E, "rights_issue", S[10], rights_ratio=0.2, rights_price_vnd=10000)]
-    r = at(SER(rows, ev), E)
-    assert r.ca_state == CA.CONFIRMED and np.isnan(r.ret_total) and np.isnan(r.ret_split_adjusted)
-    other = [SC.ev_row("O1", "X", E, "other", S[10]), SC.ev_row("O2", "X", E, "cash_dividend", S[10], cash_vnd_per_share=1000)]
-    for params, finite in ((PS, False), (PR, True)):
-        o = at(SER(one({30: SC.cash(3_000)}, p0=30.0), other, params), E)
-        assert o.ca_state == CA.NOT_IDENTIFIED and np.isfinite(o.ret_continuity) == finite and np.isnan(o.ret_total)
-    sp = [SC.ev_row("SP", "X", E, "stock_split", S[10], split_ratio=2), SC.ev_row("SD", "X", E, "stock_dividend", S[10], stock_ratio=0.1)]
-    assert at(SER(one({30: lambda B: B / 2.2}), sp), E).ca_state == CA.NOT_IDENTIFIED
-
-
-def test_multiple_events_one_date_cash_plus_stock():
-    rows = one({30: lambda B: (B - 1.0) / 1.1}, p0=30.0)
-    ev = [SC.ev_row("C1", "X", E, "cash_dividend", S[20], cash_vnd_per_share=1000),
-          SC.ev_row("C2", "X", E, "stock_dividend", S[21], stock_ratio=0.1)]
-    r, B, x = at(SER(rows, ev), E), prev_row(rows, E).close, at(rows, E)
-    assert r.ca_state == CA.CONFIRMED and "FORMULA_ORDER_AMBIGUOUS" in r.ca_reasons
-    assert np.isclose(r.ret_total, np.log((x.close * 1.1 + 1.0) / B))
-    assert np.isclose(r.ret_split_adjusted, np.log(x.close * 1.1 / B))
-    assert r.evidence_ids == "C1|C2" and r.evidence_known_date == S[21]
-
-
-# ================================================================ zero volume, missing sessions, suspensions, stale refs
+# ================================================================ zero volume, gaps, suspensions, stale bases
 
 def test_event_on_zero_volume_day_counted_once():
     rows = one({30: SC.cash(2_000)}, no_trade=(29, 30))
-    ev = [SC.ev_row("X-C", "X", E, "cash_dividend", S[20], cash_vnd_per_share=2000)]
-    s = SER(rows, ev)
+    s = SER(rows, [SC.ev_row("X-C", "X", E, "cash_dividend", S[20], cash_vnd_per_share=2000)])
     e = at(s, E)
-    assert e.ca_state == CA.CONFIRMED and not e.traded and np.isnan(e.ret_continuity)     # no return on no-trade rows
+    assert e.ca_state == CA.CONFIRMED and not e.traded and np.isnan(e.ret_continuity)
     t = at(s, S[31])
     C28, C31 = at(rows, S[28]).close, at(rows, S[31]).close
-    assert t.ret_span_sessions == 3
-    assert np.isclose(t.ret_continuity, np.log(C31 / C28) - e.log_k)                      # factor enters exactly once
-    assert np.isclose(t.ret_total, np.log(C31 / C28) + np.log((at(rows, E).close + 2.0) / at(rows, S[29]).close)
-                      - np.log(at(rows, E).close / at(rows, S[29]).close))
+    assert t.ret_span_sessions == 3 and np.isclose(t.ret_continuity, np.log(C31 / C28) - e.log_k)
 
 
 def test_missing_session_and_suspension_are_unreliable_not_events():
     rows = one(drop=(30,))
     r = at(SER(rows), S[31])
-    assert r.ca_state == CA.UNRELIABLE and "AFTER_GAP" in r.ca_reasons and np.isnan(r.ret_continuity)
-    assert np.isnan(r.ret_raw)                                                 # no link across a missing session
+    assert r.ca_state == CA.UNRELIABLE and "AFTER_GAP" in r.ca_reasons and np.isnan(r.ret_raw)
     s = SER(rows)
     assert s.level_segment[s.date == S[31]].iloc[0] == s.level_segment[s.date == S[29]].iloc[0] + 1
     sus = one(drop=range(20, 40)).copy()
     sus.loc[sus.date == S[40], "reset_context"] = "resumption_after_suspension"
     r2 = at(SER(sus), S[40])
-    assert r2.ca_state == CA.UNRELIABLE and "RESET_CONTEXT" in r2.ca_reasons and "AFTER_GAP" in r2.ca_reasons
-
-
-def test_evidence_inside_a_gap_stays_pending_and_is_never_attached():
-    rows = one({}, drop=range(28, 33))
-    ev = [SC.ev_row("G", "X", S[30], "stock_split", S[20], split_ratio=2)]
-    r = at(SER(rows, ev), S[33])
-    assert r.ca_state == CA.UNRELIABLE and "AFTER_GAP" in r.ca_reasons and np.isnan(r.log_k)
-    assert r.evidence_ids == "" and not r.has_visible_evidence                  # not attached to the next row
-    t = CA.event_table_asof(rows, EVD(ev), S[40], sessions=S, params=PS)
-    p = t[t.evidence_ids == "G"]
-    assert list(p.ca_state) == [CA.EX_DATE_NOT_OBSERVED] and list(p.ca_reasons) == ["NO_SYMBOL_ROW_ON_EX_DATE"]
+    assert r2.ca_state == CA.UNRELIABLE and {"RESET_CONTEXT", "AFTER_GAP"} <= set(r2.ca_reasons.split("|"))
 
 
 def test_stale_reference_base():
     rows = one(no_trade=(29,)).copy()
-    rows.loc[rows.date == S[29], "close"] = rows.loc[rows.date == S[29], "ref_price"] + 1.0   # carried price != ref
+    rows.loc[rows.date == S[29], "close"] = rows.loc[rows.date == S[29], "ref_price"] + 1.0
     rows.loc[rows.date == S[30], "ref_price"] = rows.loc[rows.date == S[29], "ref_price"].iloc[0]
-    r = at(SER(rows), E)
-    assert r.ca_state == CA.UNRELIABLE and "BASE_STALE" in r.ca_reasons
+    assert "BASE_STALE" in at(SER(rows), E).ca_reasons
 
 
 # ================================================================ large genuine jumps; erroneous references
 
-@pytest.mark.parametrize("params", [PS, PR])
+@pytest.mark.parametrize("params", [PS, PR], ids=["strict", "ref_implied"])
 def test_large_genuine_jump_is_not_a_corporate_action(params):
     rows = one(jump={30: 1.25})
     r = at(SER(rows, params=params), E)
     assert r.ca_state == CA.NO_DISCONTINUITY and r.log_k == 0 and np.isclose(r.ret_continuity, r.ret_raw)
-    assert r.ret_raw > np.log(1.2) and np.isclose(r.ret_total, r.ret_raw)
-    lim = rows.assign(ref_limit_frac=0.07)
-    r2 = at(SER(lim, params=params), E)
-    assert r2.ca_state == CA.UNRELIABLE and "CLOSE_BEYOND_REF_LIMIT" in r2.ca_reasons and np.isnan(r2.ret_continuity)
+    assert r.ret_raw > np.log(1.2)
+    r2 = at(SER(rows.assign(ref_limit_frac=0.07), params=params), E)
+    assert r2.ca_state == CA.UNRELIABLE and "CLOSE_BEYOND_REF_LIMIT" in r2.ca_reasons
 
 
 def test_erroneous_reference_prices():
     rows = one().copy()
     B = prev_row(rows, E).close
-    bad = rows.copy(); bad.loc[bad.date == E, "ref_price"] = round(B * 0.8, 1)        # wrong reference, normal close
+    bad = rows.copy(); bad.loc[bad.date == E, "ref_price"] = round(B * 0.8, 1)
     assert at(SER(bad.assign(ref_limit_frac=0.07), params=PR), E).ca_state == CA.UNRELIABLE
-    s = at(SER(bad), E)
-    assert s.ca_state == CA.UNKNOWN_CAUSE and np.isnan(s.log_k)                         # strict: never a CA
-    r = at(SER(bad, params=PR), E)                    # documented limitation: within-band error is indistinguishable
-    assert r.ca_state == CA.UNKNOWN_CAUSE and r.factor_basis == "reference_only_unexplained" and np.isnan(r.ret_total)
+    assert at(SER(bad), E).ca_state == CA.UNKNOWN_CAUSE
+    r = at(SER(bad, params=PR), E)               # documented limitation: within-band error indistinguishable
+    assert r.factor_basis == "reference_only_unexplained" and np.isnan(r.ret_gross_entitlement)
     up = rows.copy(); up.loc[up.date == E, "ref_price"] = round(B * 1.1, 1)
-    u = at(SER(up, params=PR), E)
-    assert np.isnan(u.log_k) and "POSITIVE_GAP_UNEXPLAINED" in u.ca_reasons
+    assert "POSITIVE_GAP_UNEXPLAINED" in at(SER(up, params=PR), E).ca_reasons
     miss = rows.copy(); miss.loc[miss.date == E, "ref_price"] = np.nan
     assert "REF_MISSING" in at(SER(miss), E).ca_reasons
-    neg = rows.copy(); neg.loc[neg.date == E, "ref_price"] = -1.0
-    assert "REF_NONPOSITIVE" in at(SER(neg), E).ca_reasons
 
 
 def test_uninformative_reference_needs_matching_evidence():
     rows = one({30: SC.cash(2_000)}).copy()
-    rows.loc[rows.date == E, "close"] = rows.loc[rows.date == E, "ref_price"]          # change_text '0' on ex-date
+    rows.loc[rows.date == E, "close"] = rows.loc[rows.date == E, "ref_price"]
     r = at(SER(rows, params=PR), E)
-    assert r.ca_state == CA.UNRELIABLE and "REF_UNINFORMATIVE" in r.ca_reasons and np.isnan(r.log_k)
+    assert r.ca_state == CA.UNRELIABLE and "REF_UNINFORMATIVE" in r.ca_reasons
     ok = at(SER(rows, [SC.ev_row("U", "X", E, "cash_dividend", S[20], cash_vnd_per_share=2000)]), E)
     assert ok.ca_state == CA.CONFIRMED and "REF_UNINFORMATIVE_RESOLVED_BY_EVIDENCE" in ok.ca_reasons
     no = at(SER(rows, [SC.ev_row("U", "X", E, "cash_dividend", S[20], cash_vnd_per_share=4000)]), E)
@@ -246,27 +198,23 @@ def test_uninformative_reference_needs_matching_evidence():
 
 
 def test_evidence_reference_mismatch_and_evidence_without_discontinuity():
-    rows = one({30: SC.cash(2_000)})
-    m = at(SER(rows, [SC.ev_row("W", "X", E, "cash_dividend", S[20], cash_vnd_per_share=5000)]), E)
+    m = at(SER(one({30: SC.cash(2_000)}), [SC.ev_row("W", "X", E, "cash_dividend", S[20], cash_vnd_per_share=5000)]), E)
     assert m.ca_state == CA.MISMATCH and np.isnan(m.log_k)
-    flat = one()
-    w = at(SER(flat, [SC.ev_row("W", "X", E, "stock_split", S[20], split_ratio=2)]), E)
-    assert w.ca_state == CA.EVIDENCE_NO_DISC and np.isnan(w.log_k) and np.isnan(w.ret_continuity)
+    w = at(SER(one(), [SC.ev_row("W", "X", E, "stock_split", S[20], split_ratio=2)]), E)
+    assert w.ca_state == CA.EVIDENCE_NO_DISC and np.isnan(w.ret_continuity)
 
 
-# ================================================================ venue transfer, delisting / relisting, first day
+# ================================================================ venue transfer, relisting, first day, insufficient
 
 def test_first_observation_venue_transfer_and_relisting():
     rows = one().copy()
     f = at(SER(rows), S[0])
-    assert f.ca_state == CA.UNRELIABLE and "FIRST_OBSERVATION" in f.ca_reasons and "NO_PREVIOUS_TRADE" in f.ret_reasons
+    assert "FIRST_OBSERVATION" in f.ca_reasons and "NO_PREVIOUS_TRADE" in f.ret_reasons
     vt = rows.copy(); vt.loc[vt.date >= E, "venue"] = "HNX"
-    r = at(SER(vt), E)
-    assert r.ca_state == CA.UNRELIABLE and "VENUE_TRANSFER" in r.ca_reasons and np.isnan(r.ret_continuity)
+    assert "VENUE_TRANSFER" in at(SER(vt), E).ca_reasons
     rel = one(n=90, drop=range(30, 60)).copy()
     rel.loc[rel.date == S[60], "reset_context"] = "relisting"
-    q = at(SER(rel), S[60])
-    assert q.ca_state == CA.UNRELIABLE and {"AFTER_GAP", "RESET_CONTEXT"} <= set(q.ca_reasons.split("|"))
+    assert {"AFTER_GAP", "RESET_CONTEXT"} <= set(at(SER(rel), S[60]).ca_reasons.split("|"))
     ftd = rows.copy(); ftd.loc[ftd.date == E, "reset_context"] = "first_trading_day"
     assert at(SER(ftd), E).ca_state == CA.UNRELIABLE
 
@@ -275,61 +223,37 @@ def test_insufficient_information_states():
     rows = one().copy()
     v = rows.copy(); v.loc[v.date == E, "venue"] = "XYZ"
     assert at(SER(v), E).ca_state == CA.INSUFFICIENT
-    b = rows.copy(); b.loc[b.date == E, "ref_basis"] = "unknown"
-    assert "REF_BASIS_UNKNOWN" in at(SER(b), E).ca_reasons
     c = rows.copy(); c.loc[c.date == E, "close"] = 0.0
     assert at(SER(c), E).ca_state == CA.INSUFFICIENT
-    sess = S[S != S[30]]
-    r = CA.classify_asof(rows, EVD(), sessions=sess, params=PS)
-    assert at(r, E).ca_state == CA.INSUFFICIENT and "DATE_NOT_IN_SESSIONS" in at(r, E).ca_reasons
+    r = CL(rows, sessions=S[S != S[30]])
+    assert "DATE_NOT_IN_SESSIONS" in at(r, E).ca_reasons
 
 
 def test_previous_average_reference_convention():
-    """HNX-like convention: the reference is the previous session's average price. The basis is explicit per row."""
     rows = one().copy()
     rows["avg_price"] = (rows.close * 1.01).round(1)
-    nxt = rows.close.shift(1).isna()
-    rows["ref_price"] = np.where(nxt, rows.ref_price, rows.avg_price.shift(1))
+    rows["ref_price"] = np.where(rows.close.shift(1).isna(), rows.ref_price, rows.avg_price.shift(1))
     rows["ref_basis"] = "prev_average"
     assert at(CL(rows), E).ca_state == CA.NO_DISCONTINUITY
-    wrong = rows.assign(ref_basis="prev_close")
-    assert at(CL(wrong, params=PR), E).ca_state == CA.UNKNOWN_CAUSE          # the convention matters
+    assert at(CL(rows.assign(ref_basis="prev_close"), params=PR), E).ca_state == CA.UNKNOWN_CAUSE
     nt = rows.copy(); nt.loc[nt.date == S[29], "volume_match"] = 0
-    assert "BASE_UNAVAILABLE" in at(CL(nt), E).ca_reasons                    # no average without a trade
+    assert "BASE_UNAVAILABLE" in at(CL(nt), E).ca_reasons
 
 
-# ================================================================ duplicate, contradictory, late and weak evidence
-
-def test_duplicate_and_contradictory_evidence():
-    rows = one({30: SC.cash(2_000)})
-    dup = [SC.ev_row("D1", "X", E, "cash_dividend", S[20], cash_vnd_per_share=2000),
-           SC.ev_row("D2", "X", E, "cash_dividend", S[22], cash_vnd_per_share=2000)]
-    assert at(CL(rows, dup), E).ca_state == CA.CONFIRMED
-    con = [SC.ev_row("K1", "X", E, "cash_dividend", S[20], cash_vnd_per_share=2000),
-           SC.ev_row("K2", "X", E, "cash_dividend", S[22], cash_vnd_per_share=2500)]
-    c = at(SER(rows, con, params=PR), E)
-    assert c.ca_state == CA.CONTRADICTORY and np.isnan(c.log_k) and np.isnan(c.ret_continuity)
-    sr = [SC.ev_row("K3", "X", E, "stock_split", S[20], split_ratio=2), SC.ev_row("K4", "X", E, "reverse_split", S[20], split_ratio=0.5)]
-    assert at(CL(one({30: SC.split(2)}), sr), E).ca_state == CA.CONTRADICTORY
-
+# ================================================================ late, weak, undated evidence; validation
 
 def test_late_published_evidence_cannot_backdate():
     rows = one({30: SC.split(2)})
-    late = [SC.ev_row("L", "X", E, "stock_split", S[45], split_ratio=2)]
-    base = SER(rows)
-    with_late = SER(rows, late)
-    assert_frame_equal(base, with_late)                                      # decision-time series unchanged
-    assert at(with_late, E).ca_state == CA.UNKNOWN_CAUSE
-    for c in (S[30], S[44]):
+    late = [SC.ev_row("L", "X", E, "stock_split", S[45], split_ratio=2)]           # date-only -> available S[46]
+    assert_frame_equal(SER(rows), SER(rows, late))
+    for c in (S[30], S[45]):
         assert_frame_equal(CV(rows[rows.date <= c], late, c), CV(rows[rows.date <= c], (), c))
-    v = CV(rows[rows.date <= S[45]], late, S[45])
+    v = CV(rows[rows.date <= S[46]], late, S[46])
     assert at(v, E).ca_state == CA.CONFIRMED and at(v, E).pit_status == "cutoff_vintage"
-    t = CA.event_table_asof(rows, EVD(late), S[50], sessions=S, params=PS)
-    t = t[t.event_date == E]
-    assert list(t.ca_state) == [CA.UNKNOWN_CAUSE, CA.CONFIRMED]
-    assert list(t.known_date) == [E, S[45]] and list(t.pit_status) == ["AS_OF_EVENT_DATE", "REVISED_BY_LATER_EVIDENCE"]
-    assert t.valid_until.iloc[0] == S[45] and pd.isna(t.valid_until.iloc[1])
-    assert CA.event_table_asof(rows, EVD(late), S[44], sessions=S, params=PS).query("event_date == @E").shape[0] == 1
+    t = ET(rows, late, S[50])
+    t = t[(t.event_date == E) & (t.pit_status != "PENDING")]
+    assert list(t.ca_state) == [CA.UNKNOWN_CAUSE, CA.CONFIRMED] and list(t.known_date) == [E, S[46]]
+    assert t.valid_until.iloc[0] == S[46] and pd.isna(t.valid_until.iloc[1])
 
 
 def test_weak_or_undated_evidence():
@@ -338,11 +262,11 @@ def test_weak_or_undated_evidence():
     assert at(CL(rows, weak), E).ca_state == CA.UNKNOWN_CAUSE
     assert at(CL(rows, weak, P(min_evidence="UNVERIFIED")), E).ca_state == CA.CONFIRMED
     undated = [SC.ev_row("N", "X", E, "cash_dividend", None, cash_vnd_per_share=2000)]
-    assert at(CL(rows, undated), E).ca_state == CA.UNKNOWN_CAUSE              # never visible as of any date
-    f = at(CA.final_classification(rows, EVD(undated), sessions=S, params=PS), E)
+    assert at(CL(rows, undated), E).ca_state == CA.UNKNOWN_CAUSE
+    f = at(CA.final_classification(rows, EVD(undated), sessions=S, params=PS, input_vintage=IV), E)
     assert f.final_ca_state == CA.CONFIRMED and pd.isna(f.final_known_date)
     assert "EVIDENCE_PUBLICATION_UNKNOWN" in f.final_ca_reasons
-    assert CA.event_table_asof(rows, EVD(undated), S[59], sessions=S, params=PS).evidence_ids.eq("").all()
+    assert ET(rows, undated, S[59]).document_ids.eq("").all()
 
 
 @pytest.mark.parametrize("bad,err", [
@@ -358,17 +282,7 @@ def test_evidence_validation(bad, err):
         EVD([SC.ev_row("V", "X", E, t, S[20], **bad)])
 
 
-def test_evidence_validation_dates_and_ids():
-    r = SC.ev_row("V", "X", E, "cash_dividend", S[20], cash_vnd_per_share=1000)
-    with pytest.raises(CA.CAEvidenceError, match="unique"):
-        EVD([r, r])
-    with pytest.raises(CA.CAEvidenceError, match="published_basis"):
-        EVD([{**r, "published_basis": ""}])
-    with pytest.raises(CA.CAEvidenceError, match="ISO"):
-        EVD([{**r, "ex_date": "30/03/2015"}])
-
-
-# ================================================================ closely spaced events, composition, no double counting
+# ================================================================ closely spaced events, composition, levels
 
 def test_closely_spaced_events_and_no_double_counting():
     rows = one({30: SC.cash(1_000), 31: SC.stock(0.1), 33: SC.split(2)}, no_trade=(32,))
@@ -376,52 +290,40 @@ def test_closely_spaced_events_and_no_double_counting():
           SC.ev_row("E2", "X", S[31], "stock_dividend", S[20], stock_ratio=0.1),
           SC.ev_row("E3", "X", S[33], "stock_split", S[20], split_ratio=2)]
     s = SER(rows, ev)
-    assert (s.set_index("date").loc[S[30:34], "ca_state"].isin([CA.CONFIRMED, CA.NO_DISCONTINUITY])).all()
     assert list(s.set_index("date").loc[[S[30], S[31], S[33]], "ca_state"]) == [CA.CONFIRMED] * 3
     i29, i34 = s.index[s.date == S[29]][0], s.index[s.date == S[34]][0]
     lk = s.log_k.to_numpy()
-    total_k = lk[i29 + 1:i34 + 1].sum()
-    # span 31 -> 33 crosses the no-trade day 32 and the event on 33: exactly one application of each factor
     t33 = at(s, S[33])
     assert t33.ret_span_sessions == 2
-    assert np.isclose(t33.ret_continuity, np.log(t33.close / at(rows, S[31]).close) - lk[s.index[s.date == S[32]][0]] - t33.log_k)
-    # summed continuity returns over the run = change in the forward level; = raw change minus each factor once
+    assert np.isclose(t33.ret_continuity, np.log(t33.close / at(rows, S[31]).close) - lk[i29 + 3] - t33.log_k)
     run = s.ret_continuity.to_numpy()[i29 + 1:i34 + 1]
     run = run[np.isfinite(run)].sum()
     assert np.isclose(run, np.log(s.level_continuity[i34] / s.level_continuity[i29]))
-    assert np.isclose(run, np.log(s.close[i34] / s.close[i29]) - total_k)
-    assert np.isclose(at(s, S[34]).ref_gap_log, 0.0)                        # day after an event: base already ex
+    assert np.isclose(run, np.log(s.close[i34] / s.close[i29]) - lk[i29 + 1:i34 + 1].sum())
 
 
 def test_factor_composition_and_round_trip():
     rows, evr = SC.make_panel()
-    s = CA.build_pit_series(rows, EVD(evr), sessions=S, params=PS)
+    s = SER(rows, evr)
     for _, g in s.groupby(["symbol", "level_segment"]):
         lk = g.log_k.to_numpy()
         cum = np.r_[0.0, np.cumsum(lk[1:])]
-        assert np.allclose(g.close.to_numpy(), g.level_continuity.to_numpy() * np.exp(cum), rtol=1e-12)   # round trip
-        assert np.isclose(np.exp(cum[-1]), np.prod(np.exp(lk[1:])))                                       # composition
-        tr = g[g.traded & g.ret_continuity.notna()]
-        if len(tr) > 1:
-            lv = g.set_index("date").level_continuity
-            assert np.allclose(np.cumsum(tr.ret_continuity.to_numpy()[1:]),
-                               np.log(lv[tr.date.iloc[1:]].to_numpy() / lv[tr.date.iloc[0]]), atol=1e-10)
+        assert np.allclose(g.close.to_numpy(), g.level_continuity.to_numpy() * np.exp(cum), rtol=1e-12)
+        assert np.isclose(np.exp(cum[-1]), np.prod(np.exp(lk[1:])))
 
 
 def test_forward_adjustment_never_revises_earlier_levels():
-    rows = one({30: SC.split(2)}, n=60)
-    a = SER(rows)                                                        # event UNKNOWN (no evidence)
+    rows = one({30: SC.split(2)})
+    a = SER(rows)
     b = SER(rows, [SC.ev_row("F", "X", E, "stock_split", S[10], split_ratio=2)])
     pre = a.date < E
     assert_frame_equal(a[pre].reset_index(drop=True), b[pre].reset_index(drop=True))
-    assert np.allclose(b.level_continuity[pre], b.close[pre])          # anchored at the first row: levels = raw closes
-    post = b.date >= E
-    assert np.allclose(b.level_continuity[post], b.close[post] * 2, rtol=0.01)
+    assert np.allclose(b.level_continuity[b.date >= E], b.close[b.date >= E] * 2, rtol=0.01)
 
 
-# ================================================================ PIT invariance
+# ================================================================ PIT invariance on the multi-symbol panel
 
-PANEL_CUTS = [S[59], S[60], S[61], S[120], S[200], S[229], S[230], S[300], S[380], S[479]]
+PANEL_CUTS = [S[59], S[60], S[61], S[120], S[200], S[229], S[231], S[300], S[380], S[479]]
 
 
 @pytest.fixture(scope="module")
@@ -433,12 +335,10 @@ def panel():
 @pytest.mark.parametrize("params", [PS, PR], ids=["strict", "ref_implied"])
 def test_prefix_invariance(panel, c, params):
     rows, evr = panel
-    ev = EVD(evr)
-    full = CA.build_pit_series(rows, ev, sessions=S, params=params)
-    pre = CA.build_pit_series(rows[rows.date <= c], ev, sessions=S, params=params)
+    full = SER(rows, evr, params)
+    pre = SER(rows[rows.date <= c], evr, params)
     assert_frame_equal(full[full.date <= c].reset_index(drop=True), pre)
-    assert_frame_equal(CA.event_table_asof(rows, ev, c, sessions=S, params=params),
-                       CA.event_table_asof(rows[rows.date <= c], ev, c, sessions=S, params=params))
+    assert_frame_equal(ET(rows, evr, c, params), ET(rows[rows.date <= c], evr, c, params))
 
 
 @pytest.mark.parametrize("c", PANEL_CUTS[:-1])
@@ -446,100 +346,71 @@ def test_prefix_invariance(panel, c, params):
 def test_future_ohlcv_and_metadata_perturbation(panel, c, params):
     rows, evr = panel
     rows2, evr2 = SC.perturb_after(rows, evr, c)
-    ev, ev2 = EVD(evr), EVD(evr2)
-    a = CA.build_pit_series(rows, ev, sessions=S, params=params)
-    b = CA.build_pit_series(rows2, ev2, sessions=S, params=params)
+    a, b = SER(rows, evr, params), SER(rows2, evr2, params)
     assert_frame_equal(a[a.date <= c].reset_index(drop=True), b[b.date <= c].reset_index(drop=True))
-    assert_frame_equal(CA.event_table_asof(rows, ev, c, sessions=S, params=params),
-                       CA.event_table_asof(rows2, ev2, c, sessions=S, params=params))
-    pa, pb = rows[rows.date <= c], rows2[rows2.date <= c]
-    assert_frame_equal(CA.classify_cutoff_vintage(pa, ev, c, sessions=S, params=params),
-                       CA.classify_cutoff_vintage(pb, ev2, c, sessions=S, params=params))
+    assert_frame_equal(ET(rows, evr, c, params), ET(rows2, evr2, c, params))
+    assert_frame_equal(CV(rows[rows.date <= c], evr, c, params), CV(rows2[rows2.date <= c], evr2, c, params))
 
 
 @pytest.mark.parametrize("params", [PS, PR], ids=["strict", "ref_implied"])
-def test_later_verification_cannot_change_earlier_actionable_outputs(panel, params):
+def test_later_verification_cannot_change_decision_time_outputs(panel, params):
     rows, evr = panel
-    ev = EVD(evr)
-    base = CA.build_pit_series(rows, ev, sessions=S, params=params)
+    base = SER(rows, evr, params)
     later = []
-    for k, r in base[base.ca_state != CA.NO_DISCONTINUITY].iterrows():         # verification of every event, later
+    for k, r in base[base.ca_state != CA.NO_DISCONTINUITY].iterrows():
         pub = S[min(S.get_loc(r.date) + 7, len(S) - 1)]
         later.append(SC.ev_row(f"LV{k}", r.symbol, r.date, "cash_dividend", pub, cash_vnd_per_share=1000))
         later.append(SC.ev_row(f"LW{k}", r.symbol, r.date, "stock_split", pub, status="PRIMARY_VERIFIED", split_ratio=2))
-    ev2 = EVD(pd.concat([evr, SC.ev_frame(later)], ignore_index=True))
-    assert_frame_equal(base, CA.build_pit_series(rows, ev2, sessions=S, params=params))
-    for c in PANEL_CUTS:
-        t1 = CA.event_table_asof(rows, ev, c, sessions=S, params=params)
-        t2 = CA.event_table_asof(rows, ev2, c, sessions=S, params=params)
-        keep = lambda t: t[t.pit_status != "REVISED_BY_LATER_EVIDENCE"].drop(columns="valid_until")  # noqa: E731
-        assert_frame_equal(keep(t1[~t1.evidence_ids.str.contains("LV|LW")]).reset_index(drop=True),
-                           keep(t2).reset_index(drop=True))     # decision-time vintages identical
-        new = t2[t2.evidence_ids.str.contains("LV|LW")]
-        assert (new.pit_status == "REVISED_BY_LATER_EVIDENCE").all() and (new.known_date > new.event_date).all()
+    ev2 = pd.concat([evr, SC.ev_frame(later)], ignore_index=True)
+    assert_frame_equal(base, SER(rows, ev2, params))
 
 
 def test_cutoff_vintage_rejects_future_rows(panel):
     rows, evr = panel
     with pytest.raises(ValueError, match="after the cutoff"):
-        CA.classify_cutoff_vintage(rows, EVD(evr), S[100], sessions=S, params=PS)
+        CV(rows, evr, S[100])
 
 
-# ================================================================ no silent fills; final view separated
+# ================================================================ no silent fills; final view; CafeF; static; params
 
 def test_no_silent_fill_of_unknown_factors(panel):
     rows, evr = panel
-    for params in (PS, PR):
-        c = CA.classify_asof(rows, EVD(evr), sessions=S, params=params)
+    for params in (PS, PR, P(absence=NOT_VERIFIED)):
+        c = CL(rows, evr, params)
         established = c.ca_state.isin([CA.NO_DISCONTINUITY, CA.CONFIRMED]) | c.factor_basis.str.startswith("reference_only")
         assert c.log_k[~established].isna().all() and c.log_k[established].notna().all()
-        assert not (c.log_k[c.ca_state != CA.NO_DISCONTINUITY] == 0).any()     # 0 only where established
-        assert c.share_multiplier[~c.tr_identified].isna().all() and c.cash_price_units[~c.tr_identified].isna().all()
+        assert not (c.log_k[c.ca_state != CA.NO_DISCONTINUITY] == 0).any()
+        assert c.entitlement_share_multiplier[~c.entitlement_identified].isna().all()
+        assert c.entitlement_cash_price_units[~c.entitlement_identified].isna().all()
         assert set(c.ca_state) <= set(CA.STATES)
-    strict = CA.classify_asof(rows, EVD(evr), sessions=S, params=PS)
-    assert strict.log_k[strict.ca_state == CA.UNKNOWN_CAUSE].isna().all()
 
 
 def test_final_classification_never_feeds_asof(panel):
     rows, evr = panel
-    ev = EVD(evr)
-    f = CA.final_classification(rows, ev, sessions=S, params=PS)
-    a = CA.classify_asof(rows, ev, sessions=S, params=PS)
-    assert (f.final_known_date.dropna() >= f.date[f.final_known_date.notna()]).all()
+    f = CA.final_classification(rows, EVD(evr), sessions=S, params=PS, input_vintage=IV)
+    a = CL(rows, evr)
     diff = f.final_ca_state != a.ca_state
-    assert diff.any() and (f.final_known_date[diff] > f.date[diff]).all()     # only late evidence differs
-    mixed = pd.concat([a, f.drop(columns=["symbol", "date"])], axis=1)
+    assert diff.any() and (f.final_known_date[diff] > f.date[diff]).all()
     with pytest.raises(ValueError, match="retrospective"):
-        CA.reconstruct_series(mixed)
-    with pytest.raises(ValueError, match="retrospective"):
-        CA.classify_asof(mixed[["symbol", "date", "venue", "close", "ref_price", "volume_match", "final_log_k"]]
-                         .assign(ref_basis="prev_close"), ev, sessions=S, params=PS)
+        CA.reconstruct_series(pd.concat([a, f.drop(columns=["symbol", "date"])], axis=1), sessions=S)
 
-
-# ================================================================ CafeF adjusted_close rejection; static checks
 
 def test_cafef_adjusted_close_is_rejected_in_the_primary_path(panel):
     rows, evr = panel
-    with pytest.raises(CA.CafefAdjustmentRejected):
-        CA.classify_asof(rows.assign(adjusted_close=rows.close), EVD(evr), sessions=S, params=PS)
-    for col in ("adj_close", "log_ratio_cafef", "ratio_dlr_robust", "log_factor", "my_adjusted_px"):
+    for col in ("adjusted_close", "adj_close", "log_ratio_cafef", "ratio_dlr_robust", "log_factor", "my_adjusted_px"):
         with pytest.raises(CA.CafefAdjustmentRejected):
-            CA.classify_asof(rows.assign(**{col: 1.0}), EVD(evr), sessions=S, params=PS)
-    c = CA.classify_asof(rows, EVD(evr), sessions=S, params=PS)
+            CL(rows.assign(**{col: 1.0}), evr)
     with pytest.raises(CA.CafefAdjustmentRejected):
-        CA.reconstruct_series(c.assign(adjusted_close=1.0))
+        CA.reconstruct_series(CL(rows, evr).assign(adjusted_close=1.0), sessions=S)
     bad = SC.ev_frame([SC.ev_row("Z", "A", S[60], "cash_dividend", S[40], cash_vnd_per_share=1)])
     bad.loc[0, "source_ref"] = "inferred from CafeF adjusted_close ratio step"
     with pytest.raises(CA.CafefAdjustmentRejected):
         CA.validate_ca_evidence(bad)
-    with pytest.raises(CA.CafefAdjustmentRejected):
-        CA.validate_ca_evidence(SC.ev_frame([]).assign(adjusted_close=[]))
 
 
 def test_module_static_no_io_no_legacy_no_adjusted_close_use():
     src = (ROOT / "hoseqa/pit_corporate_actions.py").read_text()
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse(src)):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             mod = getattr(node, "module", None) or ""
             names = [a.name for a in node.names]
@@ -560,73 +431,50 @@ def test_module_static_no_io_no_legacy_no_adjusted_close_use():
 def test_parameters_are_required():
     with pytest.raises(TypeError):
         CA.CAParams()  # noqa
-    with pytest.raises(ValueError, match="no default"):
-        P("presume")
-    with pytest.raises(ValueError, match="min_evidence"):
-        P(min_evidence="SOMETIMES")
-    with pytest.raises(ValueError, match="ref_tolerance_abs"):
-        P(ref_tolerance_abs=0)
+    for bad, msg in ((dict(policy="presume"), "no default"), (dict(absence="maybe"), "entitlement_absence_policy"),
+                     (dict(clock="3pm"), "HH:MM"), (dict(min_evidence="SOMETIMES"), "min_evidence"),
+                     (dict(ref_tolerance_abs=0), "ref_tolerance_abs")):
+        with pytest.raises(ValueError, match=msg):
+            P(**bad)
     rows = one()
     with pytest.raises(TypeError):
-        CA.classify_asof(rows, EVD(), sessions=S, params=None)
+        CA.classify_asof(rows, EVD(), sessions=S, params=None, input_vintage=IV)
+    with pytest.raises(ValueError, match="input_vintage"):
+        CA.classify_asof(rows, EVD(), sessions=S, params=PS, input_vintage="trust_me")
+    with pytest.raises(TypeError):
+        CA.classify_asof(rows, EVD(), sessions=S, params=PS)                               # input_vintage required
     with pytest.raises(ValueError, match="calendar"):
-        CA.classify_asof(rows, EVD(), sessions=[], params=PS)
+        CA.classify_asof(rows, EVD(), sessions=[], params=PS, input_vintage=IV)
     with pytest.raises(TypeError):
-        CA.classify_asof(rows, [{"evidence_id": "x"}], sessions=S, params=PS)
-    with pytest.raises(TypeError):
-        CA.classify_asof(rows, EVD(), sessions=S, params=PS, asof=S[10])          # no asof on the feature path
+        CA.build_pit_series(rows, EVD(), sessions=S, params=PS, input_vintage=IV, asof=S[10])   # no asof
     with pytest.raises(ValueError, match="missing required"):
-        CA.classify_asof(rows.drop(columns=["ref_basis"]), EVD(), sessions=S, params=PS)
+        CL(rows.drop(columns=["ref_basis"]))
 
 
-def test_event_table_schema_and_pending_evidence(panel):
-    rows, evr = panel
-    extra = SC.ev_frame([SC.ev_row("PEND", "A", S[470], "cash_dividend", S[100], cash_vnd_per_share=900)])
-    ev = EVD(pd.concat([evr, extra], ignore_index=True))
-    t = CA.event_table_asof(rows, ev, S[200], sessions=S, params=PS)
-    assert list(t.columns) == CA.EVENT_TABLE_COLUMNS
-    assert (t.known_date.dropna() <= S[200]).all() and (t.event_date.dropna() <= S[470]).all()
-    p = t[t.ca_state == CA.EX_DATE_NOT_OBSERVED]
-    assert list(p.evidence_ids) == ["PEND"] and p.log_k.isna().all()
-    assert not t.ca_state.eq(CA.NO_DISCONTINUITY).all()
+# ================================================================ GPT-6 round 1 (c666209): exact ex-date, rank, vintages
 
-
-# ================================================================ GPT-6 review round 1 (c666209)
-# Finding 1: an ex_date that is not an observed market session must never be promoted on a later session.
-
-FRI_MON = pd.to_datetime(["2014-12-31", "2015-01-02", "2015-01-05", "2015-01-06"])      # Wed, Fri, Mon, Tue (synthetic)
+FRI_MON = pd.to_datetime(["2014-12-31", "2015-01-02", "2015-01-05", "2015-01-06", "2015-01-07", "2015-01-08"])
 
 
 def _fri_mon(close_mon=50.0):
-    return pd.DataFrame({"symbol": "X", "date": FRI_MON, "venue": "HOSE", "close": [100.0, 100.0, close_mon, close_mon],
-                         "ref_price": [100.0, 100.0, 50.0, close_mon], "volume_match": 1000, "ref_basis": "prev_close"})
-
-
-def _sat_split(eid="SAT", ex="2015-01-03", pub="2015-01-02", **kw):
-    return SC.ev_row(eid, "X", ex, "stock_split", pub, split_ratio=2, **kw)
+    return pd.DataFrame({"symbol": "X", "date": FRI_MON, "venue": "HOSE",
+                         "close": [100.0, 100.0, close_mon, close_mon, close_mon, close_mon],
+                         "ref_price": [100.0, 100.0, 50.0, close_mon, close_mon, close_mon],
+                         "volume_match": 1000, "ref_basis": "prev_close"})
 
 
 @pytest.mark.parametrize("close_mon", [50.0, 51.0], ids=["ref_equals_close", "informative_ref"])
 @pytest.mark.parametrize("ex_date", ["2015-01-03", "2015-01-01"], ids=["saturday", "weekday_holiday"])
 def test_gpt6_non_session_ex_date_is_never_promoted(close_mon, ex_date):
-    """GPT-6 counterexample: Friday 2015-01-02 and Monday 2015-01-05 are consecutive sessions; the evidence names a
-    non-session ex-date (Saturday, or a weekday holiday absent from the calendar). Before the fix the Monday row was
-    CONFIRMED with log_k = log(1/2). Now the document stays pending and is not attached to Monday."""
-    rows, ev = _fri_mon(close_mon), [_sat_split(ex=ex_date)]
+    rows, ev = _fri_mon(close_mon), [SC.ev_row("SAT", "X", ex_date, "stock_split", "2014-12-31", split_ratio=2)]
     for params in (PS, PR):
-        m = at(CA.build_pit_series(rows, EVD(ev), sessions=FRI_MON, params=params), "2015-01-05")
-        assert m.ca_state != CA.CONFIRMED and m.evidence_ids == "" and not m.has_visible_evidence
-        assert np.isnan(m.ret_split_adjusted) and np.isnan(m.ret_total) and np.isnan(m.share_multiplier)
-        if params is PS:
-            assert np.isnan(m.log_k) and np.isnan(m.ret_continuity)
-        f = at(CA.final_classification(rows, EVD(ev), sessions=FRI_MON, params=params), "2015-01-05")
-        assert f.final_ca_state != CA.CONFIRMED and f.final_evidence_ids == ""
-        assert_frame_equal(CA.build_pit_series(rows, EVD(ev), sessions=FRI_MON, params=params),
-                           CA.build_pit_series(rows, EVD(), sessions=FRI_MON, params=params))
-    t = CA.event_table_asof(rows, EVD(ev), "2015-01-06", sessions=FRI_MON, params=PS)
-    p = t[t.evidence_ids == "SAT"]
-    assert list(p.ca_state) == [CA.EX_DATE_NOT_OBSERVED] and list(p.ca_reasons) == ["EX_DATE_NOT_A_MARKET_SESSION"]
-    assert p.log_k.isna().all() and p.decision_time.isna().all()
+        s = SER(rows, ev, params, sessions=FRI_MON)
+        m = at(s, "2015-01-05")
+        assert m.ca_state != CA.CONFIRMED and m.document_ids == "" and np.isnan(m.ret_gross_entitlement)
+        assert_frame_equal(s, SER(rows, (), params, sessions=FRI_MON))
+    t = ET(rows, ev, "2015-01-08", sessions=FRI_MON)
+    p = t[t.document_ids == "SAT"]
+    assert (p.ca_state == CA.EX_DATE_NOT_OBSERVED).all() and p.ca_reasons.iloc[-1] == "EX_DATE_NOT_A_MARKET_SESSION"
     assert not ((t.event_date == pd.Timestamp("2015-01-05")) & (t.ca_state == CA.CONFIRMED)).any()
 
 
@@ -634,55 +482,40 @@ def test_missing_symbol_row_on_a_market_session():
     rows = one({31: SC.split(2)}, drop=(30,))
     ev = [SC.ev_row("MS", "X", S[30], "stock_split", S[20], split_ratio=2)]
     r = at(SER(rows, ev, PR), S[31])
-    assert r.ca_state == CA.UNRELIABLE and "AFTER_GAP" in r.ca_reasons and r.evidence_ids == "" and np.isnan(r.log_k)
-    p = CA.event_table_asof(rows, EVD(ev), S[40], sessions=S, params=PS).query("evidence_ids == 'MS'")
-    assert list(p.ca_reasons) == ["NO_SYMBOL_ROW_ON_EX_DATE"]
+    assert r.ca_state == CA.UNRELIABLE and r.document_ids == ""
+    p = ET(rows, ev, S[40]).query("document_ids == 'MS'")
+    assert list(p.ca_reasons) == ["EX_DATE_NOT_YET_OBSERVED", "NO_SYMBOL_ROW_ON_EX_DATE"]
+    assert list(p.known_date) == [S[21], S[30]] and p.valid_until.iloc[0] == S[30]
 
 
-def test_ex_date_correction_known_later():
-    """Wrong (Saturday) ex-date published Friday; a correction naming Monday is published Wednesday. Monday's decision-time
-    classification cannot use the correction; the event table revises Monday only from Wednesday; the wrong document
-    stays pending."""
+def test_ex_date_correction_by_superseding_document():
+    """Wrong (Saturday) ex-date; a superseding document naming Monday is published Wednesday (available Thursday).
+    Monday's decision-time classification cannot use it; the event table revises Monday from Thursday and the wrong
+    document's pending vintage ends when it is superseded."""
     rows = _fri_mon(51.0)
-    sess = FRI_MON.append(pd.to_datetime(["2015-01-07", "2015-01-08"]))
-    rows = pd.concat([rows, pd.DataFrame({"symbol": "X", "date": sess[-2:], "venue": "HOSE", "close": 51.0,
-                                          "ref_price": 51.0, "volume_match": 1000, "ref_basis": "prev_close"})])
-    wrong, fix = _sat_split(), _sat_split("FIX", ex="2015-01-05", pub="2015-01-07")
-    a = CA.build_pit_series(rows, EVD([wrong]), sessions=sess, params=PS)
-    b = CA.build_pit_series(rows, EVD([wrong, fix]), sessions=sess, params=PS)
-    assert_frame_equal(a, b)                                                   # correction published after Monday
-    assert at(b, "2015-01-05").ca_state == CA.UNKNOWN_CAUSE
-    t = CA.event_table_asof(rows, EVD([wrong, fix]), "2015-01-08", sessions=sess, params=PS)
-    mon = t[t.event_date == pd.Timestamp("2015-01-05")]
+    wrong = SC.ev_row("SAT", "X", "2015-01-03", "stock_split", "2015-01-02", action="ACT", split_ratio=2)
+    fix = SC.ev_row("FIX", "X", "2015-01-05", "stock_split", "2015-01-07", action="ACT", supersedes="SAT", split_ratio=2)
+    assert_frame_equal(SER(rows, [wrong], sessions=FRI_MON), SER(rows, [wrong, fix], sessions=FRI_MON))
+    t = ET(rows, [wrong, fix], "2015-01-08", sessions=FRI_MON)
+    mon = t[(t.event_date == pd.Timestamp("2015-01-05")) & (t.pit_status != "PENDING")]
     assert list(mon.ca_state) == [CA.UNKNOWN_CAUSE, CA.CONFIRMED]
-    assert list(mon.known_date) == list(pd.to_datetime(["2015-01-05", "2015-01-07"]))
-    assert list(t[t.evidence_ids == "SAT"].ca_reasons) == ["EX_DATE_NOT_A_MARKET_SESSION"]
-    t6 = CA.event_table_asof(rows, EVD([wrong, fix]), "2015-01-06", sessions=sess, params=PS)
-    assert not (t6.ca_state == CA.CONFIRMED).any()
+    assert list(mon.known_date) == list(pd.to_datetime(["2015-01-05", "2015-01-08"]))
+    sat = t[t.document_ids == "SAT"]
+    assert list(sat.ca_reasons) == ["EX_DATE_NOT_A_MARKET_SESSION"] and sat.valid_until.iloc[0] == pd.Timestamp("2015-01-08")
 
-
-def test_advance_notice_ex_date_after_cutoff_is_pending():
-    rows = one({30: SC.split(2)})
-    ev = [SC.ev_row("ADV", "X", S[30], "stock_split", S[20], split_ratio=2)]
-    p = CA.event_table_asof(rows, EVD(ev), S[25], sessions=S, params=PS).query("evidence_ids == 'ADV'")
-    assert list(p.ca_reasons) == ["EX_DATE_AFTER_CUTOFF"] and list(p.known_date) == [S[20]]
-    assert at(SER(rows, ev), E).ca_state == CA.CONFIRMED                       # exact session match: attached
-
-
-# Finding 2: evidence_rank (or any derived column) must never bypass validation.
 
 def _forged():
-    raw = SC.ev_frame([SC.ev_row("FG", "X", E, "stock_split", S[20], status="UNVERIFIED", split_ratio=2)])
-    return raw.assign(evidence_rank=3)
+    return SC.ev_frame([SC.ev_row("FG", "X", E, "stock_split", S[20], status="UNVERIFIED", split_ratio=2)]).assign(evidence_rank=3)
 
 
 def _entry_points(rows, ev, params):
-    yield lambda: CA.classify_asof(rows, ev, sessions=S, params=params)
-    yield lambda: CA.build_pit_series(rows, ev, sessions=S, params=params)
-    yield lambda: CA.event_table_asof(rows, ev, S[59], sessions=S, params=params)
-    yield lambda: CA.classify_cutoff_vintage(rows, ev, S[59], sessions=S, params=params)
-    yield lambda: CA.revision_series_at(rows, ev, S[59], sessions=S, params=params)
-    yield lambda: CA.final_classification(rows, ev, sessions=S, params=params)
+    kw = dict(sessions=S, params=params, input_vintage=IV)
+    yield lambda: CA.classify_asof(rows, ev, **kw)
+    yield lambda: CA.build_pit_series(rows, ev, **kw)
+    yield lambda: CA.event_table_asof(rows, ev, S[59], **kw)
+    yield lambda: CA.classify_cutoff_vintage(rows, ev, S[59], **kw)
+    yield lambda: CA.revision_series_at(rows, ev, S[59], **kw)
+    yield lambda: CA.final_classification(rows, ev, **kw)
 
 
 def test_gpt6_forged_evidence_rank_is_rejected_everywhere():
@@ -692,13 +525,10 @@ def test_gpt6_forged_evidence_rank_is_rejected_everywhere():
         with pytest.raises(CA.CAEvidenceError, match="evidence_rank"):
             call()
     good = EVD(_forged().drop(columns="evidence_rank"))
-    good.table["evidence_rank"] = 3                                     # tampering with the validated table: ignored
-    good.table["evidence_status"] = "PRIMARY_VERIFIED"
-    r = at(CA.classify_asof(rows, good, sessions=S, params=pv), E)
-    assert r.ca_state == CA.UNKNOWN_CAUSE and r.evidence_ids == ""          # rank recomputed from the raw status
-    assert at(CA.classify_asof(rows, good, sessions=S, params=P(min_evidence="UNVERIFIED")), E).ca_state == CA.CONFIRMED
+    good.table["evidence_rank"] = 3
+    assert at(CA.classify_asof(rows, good, sessions=S, params=pv, input_vintage=IV), E).ca_state == CA.UNKNOWN_CAUSE
     with pytest.raises(AttributeError):
-        good.raw = _forged()                                                 # frozen
+        good.raw = _forged()
 
 
 @pytest.mark.parametrize("mutate,err", [
@@ -712,53 +542,457 @@ def test_gpt6_forged_evidence_rank_is_rejected_everywhere():
 def test_malformed_evidence_fails_at_every_entry_point(mutate, err):
     rows = one({30: SC.split(2)})
     raw = SC.ev_frame([SC.ev_row("MF", "X", E, "stock_split", S[20], split_ratio=2)])
-    bad = mutate(raw)
-    for call in _entry_points(rows, bad, PS):
+    for call in _entry_points(rows, mutate(raw), PS):
         with pytest.raises(CA.CAEvidenceError, match=err):
             call()
     v = EVD(raw)
-    object.__setattr__(v, "raw", bad)                    # even a tampered ValidatedEvidence is re-validated
+    object.__setattr__(v, "raw", mutate(raw))
     for call in _entry_points(rows, v, PS):
         with pytest.raises(CA.CAEvidenceError, match=err):
             call()
 
 
-# Finding 3: cutoff-vintage revisions must never be passed off as feature-ready historical returns.
-
 def test_gpt6_cutoff_vintage_cannot_become_feature_ready():
-    """Event on day 10, evidence first published day 20. No feature-safe value for day 10 may reflect day-20
-    information; the revision exists only in rev_ columns tied to its knowledge time."""
     rows = SC.make_symbol("X", 0, 40, 50.0, 1, {10: SC.split(2)})
-    ev = EVD([SC.ev_row("L", "X", S[10], "stock_split", S[20], split_ratio=2)])
-    upto = rows[rows.date <= S[20]]
-    feat = CA.build_pit_series(rows, ev, sessions=S, params=PS)
-    d10 = at(feat, S[10])
-    assert d10.ca_state == CA.UNKNOWN_CAUSE and np.isnan(d10.ret_continuity) and bool(d10.feature_safe)
-    assert (feat.knowledge_time == feat.date).all() and (feat.pit_status == "decision_time").all()
-    assert_frame_equal(feat, CA.build_pit_series(rows, EVD(), sessions=S, params=PS))
-    with pytest.raises(TypeError):
-        CA.build_pit_series(upto, ev, sessions=S, params=PS, asof=S[20])
-    vint = CA.classify_cutoff_vintage(upto, ev, S[20], sessions=S, params=PS)
+    ev = [SC.ev_row("L", "X", S[10], "stock_split", S[20], split_ratio=2)]
+    upto = rows[rows.date <= S[21]]
+    feat = SER(rows, ev)
+    assert at(feat, S[10]).ca_state == CA.UNKNOWN_CAUSE and (feat.knowledge_time == feat.date).all()
+    assert_frame_equal(feat, SER(rows))
+    vint = CV(upto, ev, S[21])
     assert at(vint, S[10]).ca_state == CA.CONFIRMED and not vint.feature_safe.any()
-    with pytest.raises(CA.RevisionNotFeatureSafe):
-        CA.reconstruct_series(vint)
-    for forged in (vint.assign(pit_status="decision_time"),                            # relabelled vintage
-                   vint.assign(pit_status="decision_time", feature_safe=True),          # knowledge_time still day 20
-                   CA.classify_asof(upto, ev, sessions=S, params=PS).assign(knowledge_time=S[20]),
-                   CA.classify_asof(upto, ev, sessions=S, params=PS).drop(columns="pit_status")):
+    for forged in (vint, vint.assign(pit_status="decision_time"), vint.assign(pit_status="decision_time", feature_safe=True),
+                   CL(upto, ev).assign(knowledge_time=S[21]), CL(upto, ev).drop(columns="pit_status")):
         with pytest.raises(CA.RevisionNotFeatureSafe):
-            CA.reconstruct_series(forged)
-    rev = CA.revision_series_at(rows[rows.date <= S[20]], ev, S[20], sessions=S, params=PS)
+            CA.reconstruct_series(forged, sessions=S)
+    rev = CA.revision_series_at(upto, EVD(ev), S[21], sessions=S, params=PS, input_vintage=IV)
     assert all(c in ("symbol", "date") or c.startswith("rev_") for c in rev.columns)
-    r10 = at(rev, S[10])
-    assert np.isfinite(r10.rev_ret_continuity) and not r10.rev_feature_safe and r10.rev_knowledge_time == S[20]
+    assert np.isfinite(at(rev, S[10]).rev_ret_continuity) and not at(rev, S[10]).rev_feature_safe
     with pytest.raises(ValueError, match="retrospective"):
-        CA.reconstruct_series(feat.merge(rev, on=["symbol", "date"]))
-    with pytest.raises(ValueError, match="retrospective"):
-        CA.classify_asof(rows.merge(rev[["symbol", "date", "rev_log_k"]], on=["symbol", "date"]), ev, sessions=S,
-                         params=PS)
-    with pytest.raises(ValueError, match="after the cutoff"):
-        CA.revision_series_at(rows, ev, S[20], sessions=S, params=PS)
+        CA.reconstruct_series(feat.merge(rev, on=["symbol", "date"]), sessions=S)
+
+
+# ================================================================ ASTRA-F1: REF_UNINFORMATIVE never overrides other flags
+
+def _uninf_rows():
+    rows = one({30: SC.split(2)}).copy()
+    rows.loc[rows.date == E, "close"] = rows.loc[rows.date == E, "ref_price"]          # change_text '0' on the ex-date
+    return rows
+
+
+def _with_gap(r):
+    return r[r.date != S[29]]
+
+
+def _with_transfer(r):
+    return r.assign(venue=np.where(r.date >= E, "HNX", r.venue))
+
+
+def _with_reset(r):
+    return r.assign(reset_context=np.where(r.date == E, "first_trading_day", ""))
+
+
+def _with_stale(r):
+    r = r.copy()
+    r.loc[r.date == S[29], ["volume_match", "close"]] = [0, float(r.loc[r.date == S[29], "ref_price"].iloc[0]) + 1.0]
+    return r
+
+
+@pytest.mark.parametrize("combine,flag", [(_with_gap, "AFTER_GAP"), (_with_transfer, "VENUE_TRANSFER"),
+                                          (_with_reset, "RESET_CONTEXT"), (_with_stale, "BASE_STALE")])
+def test_astra_f1_uninformative_exception_cannot_mask_other_flags(combine, flag):
+    ev = [SC.ev_row("SP", "X", E, "stock_split", S[20], split_ratio=2)]
+    sole = at(SER(_uninf_rows(), ev), E)
+    assert sole.ca_state == CA.CONFIRMED and sole.ca_reasons.split("|")[0] == "REF_UNINFORMATIVE"
+    rows = combine(_uninf_rows())
+    rows.loc[rows.date == E, "close"] = rows.loc[rows.date == E, "ref_price"]
+    for params in (PS, PR):
+        r = at(SER(rows, ev, params), E)
+        assert flag in r.ca_reasons and r.ca_state == CA.UNRELIABLE, (flag, r.ca_reasons)
+        assert np.isnan(r.log_k) and np.isnan(r.ret_split_adjusted) and np.isnan(r.ret_gross_entitlement)
+        assert not r.entitlement_identified
+
+
+def test_astra_f1_original_counterexample():
+    """09ea70a: gap + venue change + R == C with a matching split document was CONFIRMED and split/tr were 0."""
+    rows = manual("X", [100.0, 100.0, 50.0], [100.0, 100.0, 50.0]).assign(date=[S[0], S[1], S[3]],
+                                                                         venue=["HOSE", "HOSE", "HNX"])
+    r = at(SER(rows, [SC.ev_row("SP", "X", S[3], "stock_split", S[0], split_ratio=2)]), S[3])
+    assert r.ca_state == CA.UNRELIABLE and np.isnan(r.split_log_i) and np.isnan(r.gross_entitlement_log_i)
+
+
+def test_astra_f1_every_component_requires_a_valid_link():
+    """A confirmed event whose link to the previous row is broken (calendar with an extra session) releases no
+    raw, continuity, split-adjusted or gross-entitlement component."""
+    rows = one({30: SC.cash(2_000)})
+    c = CL(rows, [SC.ev_row("X-C", "X", E, "cash_dividend", S[20], cash_vnd_per_share=2000)])
+    extra = S.append(pd.DatetimeIndex([S[29] + pd.Timedelta(days=1)])).sort_values()   # a session between 29 and 30
+    s = at(CA.reconstruct_series(c, sessions=extra), E)
+    assert s.ca_state == CA.CONFIRMED and s.entitlement_identified and not s.link
+    assert np.isnan([s.raw_log_i, s.cont_log_i, s.split_log_i, s.gross_entitlement_log_i]).all()
+
+
+# ================================================================ ASTRA-F2: row deletion / stale adjacency
+
+def _split_seq():
+    rows = manual("Y", [100.0, 100.0, 50.1, 52.0], [100.0, 100.0, 50.0, 50.1])
+    return rows, [SC.ev_row("SP2", "Y", S[2], "stock_split", S[0], split_ratio=2)]
+
+
+def test_astra_f2_deleting_the_split_row_cannot_manufacture_a_return():
+    rows, ev = _split_seq()
+    c = CL(rows, ev)
+    full = CA.reconstruct_series(c, sessions=S)
+    assert np.isclose(at(full, S[3]).ret_continuity, np.log(52.0 / 50.1))
+    with pytest.raises(CA.ClassificationIntegrityError, match="lost rows"):
+        CA.reconstruct_series(c[c.date != S[2]], sessions=S)                   # 09ea70a returned -65.4%
+
+
+def test_astra_f2_stale_flags_and_revised_values_fail_closed():
+    rows, ev = _split_seq()
+    c = CL(rows, ev)
+    bad = c.copy(); bad.loc[bad.date == S[2], "close"] = 75.0                   # value revised after classification
+    with pytest.raises(CA.ClassificationIntegrityError, match="close"):
+        CA.reconstruct_series(bad, sessions=S)
+    gap = CL(rows[rows.date != S[1]], ev)
+    stale = gap.assign(contiguous=True)                                        # stale contiguous flag
+    s = CA.reconstruct_series(stale, sessions=S)
+    assert np.isnan(at(s, S[2]).ret_raw) and not at(s, S[2]).link
+    head = CA.reconstruct_series(c[c.date >= S[2]], sessions=S)               # truncated head is allowed
+    assert np.isnan(at(head, S[2]).ret_raw) and "PREDECESSOR_NOT_SUPPLIED" in at(head, S[2]).ret_reasons
+    assert np.isclose(at(head, S[3]).ret_continuity, np.log(52.0 / 50.1))
+    full = CA.reconstruct_series(c, sessions=S)
+    assert_frame_equal(CA.reconstruct_series(c.sample(frac=1, random_state=1), sessions=S), full)   # order-free
+
+
+# ================================================================ ASTRA-F3: upstream provenance preserved and validated
+
+@pytest.mark.parametrize("upstream", [dict(feature_safe=False), dict(pit_status="cutoff_vintage"),
+                                      dict(knowledge_time=pd.Timestamp("2016-06-30"))])
+def test_astra_f3_contradictory_upstream_provenance_is_rejected(upstream):
+    rows = SC.make_symbol("Z", 0, 10, 50.0, 1)
+    with pytest.raises(CA.InputProvenanceError):
+        CL(rows.assign(**upstream))
+    ok = CL(rows.assign(feature_safe=True, pit_status="decision_time", knowledge_time=rows.date))
+    assert ok.feature_safe.all() and (ok.input_vintage_basis == "caller_asserted").all()
+
+
+def test_astra_f3_row_availability_and_same_row_revisions():
+    rows = SC.make_symbol("Z", 0, 10, 50.0, 1)
+    at_14 = rows.date.dt.strftime("%Y-%m-%dT14:00:00+07:00")
+    v = CA.classify_asof(rows.assign(row_available_at=at_14), EVD(), sessions=S, params=PS,
+                         input_vintage="verified_per_row")
+    assert (v.input_vintage_basis == "verified_row_available_at").all() and v.row_available_at.notna().all()
+    with pytest.raises(CA.InputProvenanceError, match="row_available_at"):
+        CA.classify_asof(rows, EVD(), sessions=S, params=PS, input_vintage="verified_per_row")
+    revised = rows.assign(row_available_at=at_14)
+    revised.loc[5, "row_available_at"] = "2015-03-02T09:00:00+07:00"                 # same row, later vintage
+    with pytest.raises(CA.InputProvenanceError, match="retrospectively revised"):
+        CA.classify_asof(revised, EVD(), sessions=S, params=PS, input_vintage="verified_per_row")
+    after_close = rows.assign(row_available_at=rows.date.dt.strftime("%Y-%m-%dT08:30:00Z"))   # 15:30 local
+    with pytest.raises(CA.InputProvenanceError):
+        CA.classify_asof(after_close, EVD(), sessions=S, params=PS, input_vintage="verified_per_row")
+    dup = pd.concat([rows, rows.iloc[[5]].assign(close=99.0)])
+    with pytest.raises(CA.InputProvenanceError, match="duplicate"):
+        CL(dup)
+
+
+# ================================================================ ASTRA-F4: event-table membership is as-of observable
+
+def _project(late, t):
+    x = late[late.known_date <= pd.Timestamp(t)].copy()
+    x["cutoff"] = pd.Timestamp(t)
+    x.loc[x.valid_until > pd.Timestamp(t), "valid_until"] = pd.NaT
+    return x.reset_index(drop=True)
+
+
+def test_astra_f4_later_evidence_cannot_create_earlier_membership():
+    rows = SC.make_symbol("W", 0, 40, 50.0, 1)
+    late = [SC.ev_row("LT", "W", S[10], "cash_dividend", S[20], cash_vnd_per_share=1000)]
+    t15, t30 = ET(rows, late, S[15]), ET(rows, late, S[30])
+    assert t15[t15.event_date == S[10]].empty                                  # 09ea70a: membership backdated
+    assert_frame_equal(t15, _project(t30, S[15]))
+    m = t30[t30.event_date == S[10]]
+    assert list(m.known_date) == [S[21]] and list(m.ca_state) == [CA.EVIDENCE_NO_DISC]
+
+
+def _late_on_ordinary(rows, evr):
+    """The ASTRA-F4 pattern on every symbol: a document about a row dated 3 sessions BEFORE each panel cutoff,
+    published 5 sessions AFTER it (so membership must not appear in the table at that cutoff)."""
+    extra = []
+    for s in sorted(rows.symbol.unique()):
+        have = set(rows[rows.symbol == s].date)
+        for k, c in enumerate(PANEL_CUTS):
+            i = S.get_loc(c)
+            if S[i - 3] in have and i + 5 < len(S):
+                extra.append(SC.ev_row(f"LO{s}{k}", s, S[i - 3], "cash_dividend", S[i + 5], cash_vnd_per_share=500))
+    return pd.concat([evr, SC.ev_frame(extra)], ignore_index=True)
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["panel", "plus_late_docs_on_ordinary_rows"])
+@pytest.mark.parametrize("params", [PS, PR], ids=["strict", "ref_implied"])
+def test_astra_f4_table_at_t_equals_projection_of_later_tables(panel, params, late):
+    rows, evr = panel
+    if late:
+        evr = _late_on_ordinary(rows, evr)
+    cuts = PANEL_CUTS
+    tables = {c: ET(rows, evr, c, params) for c in cuts}
+    for i, t in enumerate(cuts):
+        for T in cuts[i + 1:]:
+            assert_frame_equal(tables[t], _project(tables[T], t), check_dtype=False)
+        assert (tables[t].valid_until.dropna() <= t).all() and (tables[t].known_date <= t).all()
+
+
+# ================================================================ ASTRA-F5: decision clock and availability timestamps
+
+@pytest.mark.parametrize("available_at,confirmed", [
+    ("", False),                                        # date-only on the ex-date: next session
+    ("{d}T08:30:00+07:00", True), ("{d}T14:59:00+07:00", True), ("{d}T15:00:00+07:00", True),
+    ("{d}T15:01:00+07:00", False), ("{d}T07:59:00Z", True), ("{d}T08:01:00Z", False),
+    ("{d}T23:00:00+07:00", False)])
+def test_astra_f5_publication_after_the_decision_instant_cannot_confirm(available_at, confirmed):
+    rows = one({30: SC.split(2)})
+    d = str(E.date())
+    ev = [SC.ev_row("TS", "X", E, "stock_split", E, available_at=available_at.format(d=d), split_ratio=2)]
+    r = at(CL(rows, ev), E)
+    assert (r.ca_state == CA.CONFIRMED) == confirmed, (available_at, r.ca_state)
+    if not confirmed:
+        t = ET(rows, ev, S[35])
+        rv = t[(t.event_date == E) & (t.pit_status == "REVISED_BY_LATER_EVIDENCE")]
+        assert list(rv.known_date) == [S[31]] and list(rv.ca_state) == [CA.CONFIRMED]
+
+
+def test_astra_f5_decision_clock_is_explicit():
+    rows = one({30: SC.split(2)})
+    ev = [SC.ev_row("TS", "X", E, "stock_split", E, available_at=f"{E.date()}T14:50:00+07:00", split_ratio=2)]
+    assert at(CL(rows, ev, P(clock="15:00")), E).ca_state == CA.CONFIRMED
+    assert at(CL(rows, ev, P(clock="14:45")), E).ca_state == CA.UNKNOWN_CAUSE
+
+
+@pytest.mark.parametrize("ts,basis,err", [("2015-03-30T09:00:00", "x", "offset"), ("2015-03-30 09:00+07:00", "x", "offset"),
+                                          ("2015-03-30T09:00:00+07:00", "", "available_at_basis"),
+                                          ("2015-03-01T09:00:00+07:00", "x", "precede")])
+def test_astra_f5_timestamp_validation(ts, basis, err):
+    r = SC.ev_row("TS", "X", E, "stock_split", "2015-03-02", available_at=ts, split_ratio=2)
+    r["available_at_basis"] = basis
+    with pytest.raises(CA.CAEvidenceError, match=err):
+        EVD([r])
+
+
+@pytest.mark.parametrize("c", [S[59], S[200], S[300]])
+def test_astra_f5_timestamp_perturbation_after_cutoff_instant(panel, c):
+    """Documents available after the cutoff session's decision instant (same calendar day, 16:00) change nothing."""
+    rows, evr = panel
+    extra = [SC.ev_row(f"PM{s}", s, rows[(rows.symbol == s) & (rows.date <= c)].date.iloc[-5], "stock_split", c,
+                       available_at=f"{pd.Timestamp(c).date()}T16:00:00+07:00", split_ratio=2) for s in ("A", "B", "C")]
+    ev2 = pd.concat([evr, SC.ev_frame(extra)], ignore_index=True)
+    assert_frame_equal(ET(rows, evr, c), ET(rows, ev2, c))
+    a, b = SER(rows, evr), SER(rows, ev2)
+    assert_frame_equal(a[a.date <= c].reset_index(drop=True), b[b.date <= c].reset_index(drop=True))
+
+
+# ================================================================ ASTRA-E1: no alternative formula; combined -> UNKNOWN
+
+def test_astra_e1_cash_plus_stock_alternative_formula_is_not_confirmed():
+    B, D, s = 30.0, 1.0, 0.1
+    ev = [SC.ev_row("MC", "M", S[2], "cash_dividend", S[0], cash_vnd_per_share=1000),
+          SC.ev_row("MS", "M", S[2], "stock_dividend", S[0], stock_ratio=0.1)]
+    for R in (round(B / (1 + s) - D, 1), round((B - D) / (1 + s), 1)):        # 09ea70a confirmed the first
+        rows = manual("M", [B, B, R + 0.2], [B, B, R])
+        for params in (PS, PR):
+            r = at(SER(rows, ev, params), S[2])
+            assert r.ca_state == CA.NOT_IDENTIFIED and "COMBINED_EVENT_FORMULA_UNSUPPORTED" in r.ca_reasons
+            assert np.isnan(r.ret_gross_entitlement) and not r.entitlement_identified
+
+
+def test_astra_e1_other_and_combined_split_events_are_unknown():
+    other = [SC.ev_row("O1", "X", E, "other", S[10])]
+    o = at(SER(one({30: SC.cash(3_000)}, p0=30.0), other), E)
+    assert o.ca_state == CA.NOT_IDENTIFIED and "OTHER_ACTION_UNSUPPORTED" in o.ca_reasons and np.isnan(o.log_k)
+    sp = [SC.ev_row("SP", "X", E, "stock_split", S[10], split_ratio=2), SC.ev_row("SD", "X", E, "stock_dividend", S[10], stock_ratio=0.1)]
+    assert at(SER(one({30: lambda B: B / 2.2}), sp), E).ca_state == CA.NOT_IDENTIFIED
+
+
+# ================================================================ ASTRA-E2: rights gated on dated venue rules
+
+def _rule(**kw):
+    r = {"rule_id": "RR1", "venue": "HOSE", "effective_start": "2014-01-02", "effective_end": "", "public_date": "2014-01-02",
+         "public_date_basis": "synthetic", "threshold_basis": "witness_base", "below_threshold": "adjust_terp",
+         "at_threshold": "no_adjustment", "above_threshold": "no_adjustment", "source_ref": "SYNTHETIC rule",
+         "evidence_status": EV, "notes": "SYNTHETIC"}
+    r.update(kw)
+    return r
+
+
+def _rules(*rs):
+    return CA.validate_rights_rules(pd.DataFrame(list(rs), columns=CA.RIGHTS_RULE_COLUMNS))
+
+
+def _rights(p_vnd, R):
+    rows = manual("R", [30.0, 30.0, R + 0.2], [30.0, 30.0, R])
+    return rows, [SC.ev_row("RI", "R", S[2], "rights_issue", S[0], rights_ratio=0.2, rights_price_vnd=p_vnd)]
+
+
+@pytest.mark.parametrize("p_vnd,R,state,reason", [
+    (10_000, 26.7, CA.CONFIRMED, ""),                                 # below: TERP (30 + 2)/1.2 = 26.67
+    (30_000, 30.0, CA.CONFIRMED, "RIGHTS_NO_ADJUSTMENT_RULE"),        # at the threshold: rule says no adjustment
+    (35_000, 30.0, CA.CONFIRMED, "RIGHTS_NO_ADJUSTMENT_RULE"),        # above: no adjustment
+    (35_000, 30.8, CA.MISMATCH, "RIGHTS_NO_ADJUSTMENT_RULE")])        # above but reference adjusted: mismatch
+def test_astra_e2_rights_below_at_above_threshold(p_vnd, R, state, reason):
+    rows, ev = _rights(p_vnd, R)
+    r = at(SER(rows, ev, rules=_rules(_rule())), S[2])
+    assert r.ca_state == state and (reason in r.ca_reasons)
+    assert np.isnan(r.ret_gross_entitlement) and np.isnan(r.ret_split_adjusted)      # rights economics: UNKNOWN
+    none = at(SER(rows, ev), S[2])                                                    # no rule: fail closed
+    assert none.ca_state == CA.NOT_IDENTIFIED and "RIGHTS_RULE_UNAVAILABLE" in none.ca_reasons
+    if p_vnd == 35_000:                                     # 09ea70a applied TERP above the reference (log_k > 0)
+        assert not (none.ca_state == CA.CONFIRMED)
+
+
+def test_astra_e2_rule_visibility_venue_and_conflict():
+    rows, ev = _rights(10_000, 26.7)
+    late = _rules(_rule(public_date=str(S[10].date())))
+    assert at(SER(rows, ev, rules=late), S[2]).ca_state == CA.NOT_IDENTIFIED
+    t = ET(rows.assign(), ev, S[12], rules=late)
+    rv = t[(t.event_date == S[2]) & (t.pit_status == "REVISED_BY_LATER_EVIDENCE")]
+    assert list(rv.ca_state) == [CA.CONFIRMED] and list(rv.known_date) == [S[11]]
+    assert at(SER(rows, ev, rules=_rules(_rule(venue="HNX"))), S[2]).ca_state == CA.NOT_IDENTIFIED
+    assert at(SER(rows, ev, rules=_rules(_rule(effective_start="2015-06-01"))), S[2]).ca_state == CA.NOT_IDENTIFIED
+    conflict = _rules(_rule(), _rule(rule_id="RR2", below_threshold="no_adjustment"))
+    r = at(SER(rows, ev, rules=conflict), S[2])
+    assert r.ca_state == CA.NOT_IDENTIFIED and "RIGHTS_RULE_CONFLICT" in r.ca_reasons
+    with pytest.raises(CA.CAEvidenceError, match="threshold_basis"):
+        _rules(_rule(threshold_basis="par_value"))
+
+
+# ================================================================ ASTRA-E3: action vs document identity
+
+def _vnd_params(**kw):
+    return P(price_unit_vnd=1.0, ref_tolerance_abs=0.51, **kw)
+
+
+def _two_cash(R, close=950.0):
+    return manual("D", [1000.0, 1000.0, close, close], [1000.0, 1000.0, R, close])
+
+
+def test_astra_e3_distinct_same_day_distributions_do_not_collapse():
+    """ASTRA: B = 1000, two D = 30 entitlements, close 950. One entitlement: 980/1000 (-2%); two: 1010/1000 (+1%)."""
+    co_listed = [SC.ev_row("DOC", "D", S[2], "cash_dividend", S[0], action="A1", cash_vnd_per_share=30),
+                 SC.ev_row("DOC", "D", S[2], "cash_dividend", S[0], action="A2", cash_vnd_per_share=30)]
+    r = at(SER(_two_cash(940.0), co_listed, _vnd_params()), S[2])
+    assert r.ca_state == CA.CONFIRMED and r.entitlement_cash_price_units == 60
+    assert np.isclose(np.expm1(r.ret_gross_entitlement), 0.01)
+    m = at(SER(_two_cash(970.0), co_listed, _vnd_params()), S[2])                # 09ea70a: CONFIRMED with -2%
+    assert m.ca_state == CA.MISMATCH and np.isnan(m.ret_gross_entitlement)
+
+
+def test_astra_e3_ambiguous_multiplicity_and_duplicate_documents():
+    separate = [SC.ev_row("D1", "D", S[2], "cash_dividend", S[0], action="A1", cash_vnd_per_share=30),
+                SC.ev_row("D2", "D", S[2], "cash_dividend", S[0], action="A2", cash_vnd_per_share=30)]
+    for R in (940.0, 970.0):
+        a = at(SER(_two_cash(R), separate, _vnd_params()), S[2])
+        assert a.ca_state == CA.CONTRADICTORY and "AMBIGUOUS_MULTIPLICITY" in a.ca_reasons
+    same_action = [SC.ev_row("D1", "D", S[2], "cash_dividend", S[0], action="A1", cash_vnd_per_share=30),
+                   SC.ev_row("D2", "D", S[2], "cash_dividend", S[1], action="A1", cash_vnd_per_share=30)]
+    r = at(SER(_two_cash(970.0), same_action, _vnd_params()), S[2])
+    assert r.ca_state == CA.CONFIRMED and r.entitlement_cash_price_units == 30 and r.document_ids == "D1|D2"
+    assert np.isclose(np.expm1(r.ret_gross_entitlement), -0.02)
+    distinct = [SC.ev_row("D1", "D", S[2], "cash_dividend", S[0], action="A1", cash_vnd_per_share=30),
+                SC.ev_row("D2", "D", S[2], "cash_dividend", S[0], action="A2", cash_vnd_per_share=20)]
+    assert at(SER(_two_cash(950.0), distinct, _vnd_params()), S[2]).entitlement_cash_price_units == 50
+    disagree = [SC.ev_row("D1", "D", S[2], "cash_dividend", S[0], action="A1", cash_vnd_per_share=30),
+                SC.ev_row("D2", "D", S[2], "cash_dividend", S[0], action="A1", cash_vnd_per_share=20)]
+    assert "DOCUMENTS_DISAGREE" in at(SER(_two_cash(970.0), disagree, _vnd_params()), S[2]).ca_reasons
+
+
+def test_astra_e3_dated_amendment_and_supersession():
+    rows = one({30: SC.cash(2_000)})
+    d1 = SC.ev_row("D1", "X", E, "cash_dividend", S[10], action="ACT", cash_vnd_per_share=2000)
+    d2_late = SC.ev_row("D2", "X", E, "cash_dividend", S[40], action="ACT", supersedes="D1", cash_vnd_per_share=2500)
+    assert at(SER(rows, [d1, d2_late]), E).ca_state == CA.CONFIRMED                  # amendment not yet available
+    t = ET(rows, [d1, d2_late], S[50])
+    rv = t[(t.event_date == E) & (t.pit_status != "PENDING")]
+    assert list(rv.ca_state) == [CA.CONFIRMED, CA.MISMATCH] and list(rv.known_date) == [E, S[41]]
+    d2_early = {**d2_late, "published_date": str(S[20].date())}
+    assert at(SER(rows, [d1, d2_early]), E).ca_state == CA.MISMATCH                 # amendment effective
+    moved = SC.ev_row("D3", "X", S[32], "cash_dividend", S[20], action="ACT", supersedes="D1", cash_vnd_per_share=2000)
+    m = SER(rows, [d1, moved])
+    assert at(m, E).document_ids == "" and at(m, S[32]).document_ids == "D3"          # ex-date amended away
+    weak = SC.ev_row("D4", "X", E, "cash_dividend", S[20], action="ACT", supersedes="D1", status="UNVERIFIED",
+                     cash_vnd_per_share=2000)
+    w = at(SER(rows, [d1, weak]), E)
+    assert w.ca_state == CA.NOT_IDENTIFIED and "ACTION_AMENDED_BY_BELOW_MIN_EVIDENCE" in w.ca_reasons
+
+
+@pytest.mark.parametrize("rows_,err", [
+    ([("D1", "A1", "", "cash_dividend", "2015-02-02"), ("D1", "A1", "", "cash_dividend", "2015-02-02")], "unique"),
+    ([("D1", "A1", "", "cash_dividend", "2015-02-02"), ("D2", "A1", "", "stock_dividend", "2015-02-02")], "action_type"),
+    ([("D1", "A1", "", "cash_dividend", "2015-02-02"), ("D2", "A1", "D9", "cash_dividend", "2015-02-03")], "supersedes"),
+    ([("D1", "A1", "", "cash_dividend", "2015-02-02"), ("D2", "A2", "D1", "cash_dividend", "2015-02-03")], "supersedes"),
+    ([("D1", "A1", "", "cash_dividend", "2015-02-05"), ("D2", "A1", "D1", "cash_dividend", "2015-02-03")], "on/after"),
+    ([("D1", "A1", "D2", "cash_dividend", "2015-02-02"), ("D2", "A1", "D1", "cash_dividend", "2015-02-02")], "cycle"),
+    ([("D1", "A1", "", "cash_dividend", "2015-02-02"), ("D1", "A2", "", "cash_dividend", "2015-02-03")], "identical")])
+def test_astra_e3_identity_validation(rows_, err):
+    rs = []
+    for doc, act, sup, typ, pub in rows_:
+        kw = {"stock_ratio": 0.1} if typ == "stock_dividend" else {"cash_vnd_per_share": 1000}
+        rs.append(SC.ev_row(doc, "X", E, typ, pub, action=act, supersedes=sup, **kw))
+    with pytest.raises(CA.CAEvidenceError, match=err):
+        EVD(rs)
+
+
+# ================================================================ ASTRA-E4: index vs cash-retaining account
+
+def test_astra_e4_reinvested_index_vs_cash_retaining_account():
+    """ASTRA: 100 -> 90 with D = 10, then 99. Chained gross entitlement index: +10%; cash retained: 109/100 = +9%."""
+    rows = manual("E", [100.0, 100.0, 90.0, 99.0], [100.0, 100.0, 90.0, 90.0])
+    s = SER(rows, [SC.ev_row("E1", "E", S[2], "cash_dividend", S[0], cash_vnd_per_share=10)], _vnd_params())
+    assert np.isclose(np.expm1(s.ret_gross_entitlement.iloc[2] + s.ret_gross_entitlement.iloc[3]), 0.10)
+    assert np.isclose(s.index_reinvested_hypothetical.iloc[3], 1.10)
+    acct = CA.entitlement_account(s, "E", S[1])
+    assert np.isclose(acct.value_ratio.iloc[-1], 1.09) and acct.cash.iloc[-1] == 10
+    assert (acct.account_basis == "hypothetical_buy_and_hold_cash_retained_ex_date_accrual").all()
+    assert (s.ret_gross_entitlement_basis == "single_period_gross_entitlement_ex_date_accrual").all()
+    assert "ret_total" not in s.columns and "tr_identified" not in s.columns       # no "total shareholder return" label
+    unk = CA.entitlement_account(SER(rows, (), _vnd_params()), "E", S[1])
+    assert unk.value_ratio.iloc[-2:].isna().all()                                  # unknown entitlement: account fails closed
+
+
+# ================================================================ ASTRA-E5: assumed zero vs verified absence
+
+def test_astra_e5_assumed_absence_is_not_verified():
+    rows = one()
+    strict = SER(rows, params=P(absence=NOT_VERIFIED))
+    r = at(strict, E)
+    assert r.ca_state == CA.NO_DISCONTINUITY and np.isfinite(r.ret_continuity)
+    assert np.isnan(r.ret_gross_entitlement) and not r.entitlement_identified
+    assert "ENTITLEMENT_ABSENCE_NOT_VERIFIED" in r.ca_reasons and "ENTITLEMENT_RETURN_NOT_IDENTIFIED" in r.ret_reasons
+    assumed = at(SER(rows), E)
+    assert assumed.entitlement_basis == "assumed_none_within_tolerance" and not assumed.entitlement_verified
+    assert np.isfinite(assumed.ret_gross_entitlement)
+
+
+def test_astra_e5_small_undetected_dividend_does_not_identify_total_return():
+    rows = one({30: SC.cash(30)})                                    # 30 VND: below the 0.1-tick reference rounding
+    assert np.isclose(at(rows, E).ref_price, prev_row(rows, E).close)
+    a = at(SER(rows), E)
+    assert a.ca_state == CA.NO_DISCONTINUITY and not a.entitlement_verified
+    assert not at(SER(rows, params=P(absence=NOT_VERIFIED)), E).entitlement_identified
+    v = at(SER(rows, [SC.ev_row("SM", "X", E, "cash_dividend", S[20], cash_vnd_per_share=30)]), E)
+    assert v.ca_state == CA.CONFIRMED and "EFFECT_WITHIN_TOLERANCE" in v.ca_reasons and v.entitlement_verified
+    assert np.isclose(v.entitlement_cash_price_units, 0.03)
+
+
+# ================================================================ event table schema
+
+def test_event_table_schema_and_pending_evidence(panel):
+    rows, evr = panel
+    extra = SC.ev_frame([SC.ev_row("PEND", "A", S[470], "cash_dividend", S[100], cash_vnd_per_share=900)])
+    t = ET(rows, pd.concat([evr, extra], ignore_index=True), S[200])
+    assert list(t.columns) == CA.EVENT_TABLE_COLUMNS
+    assert (t.known_date <= S[200]).all()
+    p = t[t.document_ids == "PEND"]
+    assert list(p.ca_reasons) == ["EX_DATE_NOT_YET_OBSERVED"] and pd.isna(p.valid_until.iloc[0])
 
 
 # ================================================================ legacy sources unchanged

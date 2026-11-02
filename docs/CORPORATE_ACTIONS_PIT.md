@@ -1,215 +1,272 @@
 # Point-in-time corporate actions, adjustment and causal returns (PR 4)
 
-Module: `hoseqa/pit_corporate_actions.py`. Tests: `tests/test_pit_corporate_actions.py`, with synthetic data from `tests/synthetic_corporate_actions.py` (2015–2016 dates only).
+Module: `hoseqa/pit_corporate_actions.py`. Tests: `tests/test_pit_corporate_actions.py`, with synthetic data from `tests/synthetic_corporate_actions.py` (2014–2016 dates only).
 
-**Status.** This is source-only, synthetic-tested infrastructure. It is **not wired into any pipeline**, has **not been run on real market data**, and makes **no claim of real-data PIT validity**. The legacy `hoseqa/adjustment.py` (backward adjustment from the CafeF `adjusted_close` ratio) and the `hosefeat/obs.py` → `outputs/adj_events.csv` dependency are archival and unchanged. Both are SHA-256 pinned by a test.
+**Status.**
+- Source-only, synthetic-tested infrastructure. **Not wired into any pipeline**, **not run on real market data**, and **no claim of real-data PIT validity**.
+- The legacy `hoseqa/adjustment.py` and the `hosefeat/obs.py` → `outputs/adj_events.csv` dependency are archival and unchanged (SHA-256 pinned).
+- ASTRA's audit of `09ea70a` was NO-GO. This version is the remediation; the remediation matrix is in §12.
+
+> **PIT guarantees are conditional on trustworthy input vintages.** The module checks the provenance it is given:
+> - `row_available_at`, `knowledge_time`, `feature_safe` and `pit_status` on price rows;
+> - `available_at` / `published_date` on documents and `public_date` on rights rules.
+>
+> It cannot authenticate a document, prove a publication timestamp, or prove that a price row was not revised later. `input_vintage` is required:
+> - `verified_per_row`: every row carries `row_available_at`;
+> - `caller_asserted_pit`: the caller asserts the vintage.
+>
+> Every output records `input_vintage_basis`.
 
 ---
 
 ## 1. What the module refuses to use
 
-| Excluded input | Why | Enforcement |
+| Excluded input | Enforcement |
+|---|---|
+| CafeF `adjusted_close` and any derived column (`adj_*`, `log_ratio_cafef`, `ratio_*`, `log_factor`, `factor_step`, `event_class`, or any name containing "adjusted"); evidence whose source cites `adjusted_close` | `CafefAdjustmentRejected` at every entry point, plus a static AST test |
+| Global ratio steps, post-event medians, whole-sample tolerances | Not implemented; mutants M1–M3 are caught |
+| `outputs/adj_events.csv` or any file | No I/O (static test) |
+| `final_*`, `retro_*`, `rev_*` columns | Rejected by every decision-time entry point |
+| Input rows with contradictory provenance (F3) | `InputProvenanceError`. Cases: `feature_safe` ≠ True; `pit_status` ≠ `decision_time`; `knowledge_time` ≠ row date; `row_available_at` after the session's decision instant; duplicate `(symbol, date)` vintages. |
+
+## 2. Decision clock (F5)
+
+**Decision instant.** Each session t has the decision instant `date(t) + decision_time_local` in **Asia/Ho_Chi_Minh**. `decision_time_local` is a required parameter, open decision **C9**. Anything used for session t must have been available by that instant.
+
+| Item | First session at which it is usable |
+|---|---|
+| Document with `available_at` (ISO 8601 **with a UTC offset**, plus `available_at_basis`) | First session whose decision instant is ≥ `available_at` |
+| Date-only document (`published_date` only) | **First session after** `published_date` (conservative) |
+| Document without `published_date` | Never (final view only) |
+| Rights rule | First session after `public_date` |
+| Price row with `row_available_at` | Must be ≤ its own session's decision instant, else rejected |
+
+**Validation.**
+- A timestamp without an offset is rejected.
+- `available_at` without a basis is rejected.
+- An `available_at` whose local date precedes the document's `published_date` is rejected.
+
+## 3. Observations and the reference witness
+
+**Observations.**
+- `C_t`: close. On a no-trade row this is the carried reference.
+- `R_t`: exchange reference (`close − change`).
+- `B_t`: witness base, chosen by an explicit per-row `ref_basis`:
+  - `prev_close` → `C_{t−1}`;
+  - `prev_average` → the previous session's average price;
+  - `unknown` → no witness.
+
+**Witness.**
+- `g_t = log(R_t / B_t)`.
+- A discontinuity exists iff `|R_t − B_t| > ref_tolerance_abs` (open decision C2).
+
+**Unreliability flags.** Each flag is evaluated **independently**: `FIRST_OBSERVATION`, `AFTER_GAP`, `VENUE_TRANSFER`, `RESET_CONTEXT`, `REF_MISSING`, `REF_NONPOSITIVE`, `REF_BASIS_UNKNOWN`, `BASE_UNAVAILABLE`, `BASE_STALE`, `REF_UNINFORMATIVE`, `CLOSE_BEYOND_REF_LIMIT`.
+
+**F1 rule.** Visible, uncontradicted evidence whose implied reference equals `R_t` can resolve `REF_UNINFORMATIVE` **only when it is the sole flag**. It never overrides `AFTER_GAP`, `VENUE_TRANSFER`, `RESET_CONTEXT`, `BASE_STALE` or any other flag.
+
+## 4. Evidence: documents, actions, amendments (E3)
+
+**Schema** (`CA_EVIDENCE_COLUMNS`, exact): `document_id, action_id, supersedes_document_id, symbol, ex_date, action_type, cash_vnd_per_share, stock_ratio, split_ratio, rights_ratio, rights_price_vnd, published_date, published_basis, available_at, available_at_basis, source_ref, evidence_status, notes`.
+
+**Identity.**
+- One row is one document's statement about one action. `(document_id, action_id)` is unique.
+- A document may describe several actions, and an action may be described by several documents.
+- Every row of a document must have identical dates, basis, source and status. `symbol` and `action_type` are fixed per action.
+
+**Several documents for one action.**
+- The effective documents must agree on the terms and the ex-date. Otherwise the state is `CONTRADICTORY_EVIDENCE` (`DOCUMENTS_DISAGREE` / `ACTION_EX_DATE_CONFLICT`).
+- The action is counted **once**.
+
+**Amendments.**
+- `supersedes_document_id` names an earlier document of the same action.
+- The superseding document must not be dated earlier. Cycles are rejected.
+- The amendment takes effect **from its own availability**. It may change the terms or move the ex-date to another session.
+- If the only effective document is below `min_evidence`, the action fails closed (`ACTION_AMENDED_BY_BELOW_MIN_EVIDENCE`).
+
+**Distinct actions on one date.**
+- They are composed, never collapsed.
+- Two actions with **identical type and terms** that are not listed together in at least one document are **ambiguous** (`AMBIGUOUS_MULTIPLICITY` → `CONTRADICTORY_EVIDENCE`). They could be one action reported twice, or two actions.
+- Two split actions on one date are always ambiguous.
+
+**Units.** Every term is **per pre-event share**:
+- cash and rights subscription price in VND (converted with `price_unit_vnd`);
+- `stock_ratio` = new shares per old share;
+- `split_ratio` = post-event shares per pre-event share;
+- `rights_ratio` = rights shares per old share.
+
+**Attachment.**
+- A document attaches only to the row whose date **equals** `ex_date`. It is never redated.
+- Otherwise it is **pending** in the event table.
+
+**Validation cannot be bypassed.** `ValidatedEvidence` is immutable, and every entry point re-validates from the raw columns, recomputing `evidence_rank`.
+
+## 5. Implied reference (E1, E2)
+
+| Event (single group) | `R*` | Basis |
 |---|---|---|
-| CafeF `adjusted_close` and anything derived from it: `adj_*`, `log_ratio_cafef`, `ratio_dlr*`, `ratio_z`, `ratio_step`, `log_factor`, `factor_step`, `event_class`, any column containing "adjusted" | Backward-adjusted to a 2026 download. Every pre-2024 value encodes 2024–2026 corporate actions (audit item 9). | `CafefAdjustmentRejected` raised by `classify_asof`, `classify_cutoff_vintage`, `revision_series_at`, `final_classification`, `reconstruct_series`, `event_table_asof` and `validate_ca_evidence`. Evidence whose `source_ref` mentions `adjusted_close` is also rejected. A static AST test checks that the module never reads such a column. |
-| Global ratio steps, post-event interval medians, whole-sample tolerances | Look-ahead (audit items 11, 12, 14) | Not implemented. Tolerance is an explicit parameter. Mutation tests M1–M3 show these would be caught. |
-| `outputs/adj_events.csv`, any file | Hidden global input (audit item 3) | No I/O in the module (static test). Inputs are DataFrames. |
-| `final_*` / `retro_*` columns | Retrospective knowledge | Rejected by the as-of entry points. |
+| Cash (sum of distinct actions) | `B − ΣD` | Value conservation per pre-event share |
+| Stock dividend / bonus | `B / (1 + Σs)` | Value conservation |
+| Split / reverse split | `B / m` | Value conservation |
+| Rights issue | From a **dated, visible, venue-specific rule** (`validate_rights_rules`), by the subscription price vs the threshold `B`: `adjust_terp` → `(B + p r)/(1 + r)`; `no_adjustment` → `B` | Rule table. **No rule is committed**, so rights are UNKNOWN by default. |
+| Several groups (e.g. cash + stock), `other`, several rights actions, split combined with anything | **Not identified** → `CORPORATE_ACTION_FACTOR_NOT_IDENTIFIED` | No verified combined formula. The former "match either cash + stock order" behaviour is removed. |
 
-## 2. Observations and decision time
+**Rights rules.**
+- Columns: `rule_id, venue, effective_start, effective_end, public_date, public_date_basis, threshold_basis ('witness_base' only), below_threshold, at_threshold, above_threshold, source_ref, evidence_status, notes`.
+- A rule applies at session t if all of the following hold:
+  - the venue matches;
+  - `effective_start ≤ t ≤ effective_end`;
+  - it is available by t's decision instant;
+  - its evidence is ≥ `min_evidence`.
+- Disagreeing applicable rules give `RIGHTS_RULE_CONFLICT`, which is UNKNOWN.
+- A rights issue never identifies split-adjusted or gross-entitlement returns: holder decisions are not modelled.
 
-For symbol s and market session t (decision time = end of session t):
+**Matching.**
+- `|R_t − R*| ≤ tol` → `CONFIRMED_CORPORATE_ACTION` with `log_k = g_t`. If `|R* − B| ≤ tol`, the reason `EFFECT_WITHIN_TOLERANCE` is added.
+- No match with a discontinuity → `EVIDENCE_REFERENCE_MISMATCH`.
+- No match without a discontinuity → `EVIDENCE_WITHOUT_DISCONTINUITY`.
 
-| Symbol | Meaning |
+## 6. States and factors
+
+| `ca_state` | `log_k` |
 |---|---|
-| `C_t` | Raw close, in price units (e.g. thousand VND). On a no-trade row (`volume_match = 0`) this is the carried reference, not a trade price. |
-| `R_t` | Exchange reference price of session t, `R_t = close − change` from `change_text` (parsed by the caller). NaN if unparseable. |
-| `B_t` | Witness base: the price from which the exchange derives `R_t` when nothing happens. `ref_basis` (explicit per row, from dated metadata; never inferred) is one of: `prev_close` → `C_{t−1}`; `prev_average` → the previous session's average price (`avg_price`, previous row traded); `unknown` → no witness. |
-| `sessions` | Explicit market-session calendar (for example the PR 2 PIT calendar). It decides whether row t−1 is the previous session. |
-| Evidence | Dated corporate-action documents, validated by `validate_ca_evidence` (§4). A document is visible at `asof` only if `published_date ≤ asof` and `evidence_status ≥ min_evidence`. A blank `published_date` is never visible as of any date. |
+| `NO_DISCONTINUITY` | 0, from the witness (with `log_k_halfwidth`) |
+| `CONFIRMED_CORPORATE_ACTION` | `g_t` |
+| `REFERENCE_DISCONTINUITY_UNKNOWN_CAUSE`, `CORPORATE_ACTION_FACTOR_NOT_IDENTIFIED` | `unexplained_gap_policy` (C1): `unknown` → NaN; `reference_implied_continuity` → `g_t` (except an unexplained **positive** gap → NaN) |
+| `EVIDENCE_REFERENCE_MISMATCH`, `EVIDENCE_WITHOUT_DISCONTINUITY`, `CONTRADICTORY_EVIDENCE`, `UNRELIABLE_REFERENCE`, `INSUFFICIENT_INFORMATION` | NaN |
 
-## 3. Reference witness and states
+UNKNOWN is NaN. Nothing is silently filled with 0 or 1.0.
 
-**Reference gap:** `g_t = log(R_t / B_t)`.
+## 7. Entitlements: verified vs assumed (E5)
 
-**Discontinuity:** `|R_t − B_t| > ref_tolerance_abs`. The tolerance is explicit and covers tick rounding of the exchange reference and `change_text` precision (open decision C2).
+| Row | `entitlement_share_multiplier m`, `entitlement_cash D` | `entitlement_basis` | `entitlement_verified` |
+|---|---|---|---|
+| `CONFIRMED` cash / stock / split | From the evidence | `evidence_confirmed` | True |
+| `NO_DISCONTINUITY`, `entitlement_absence_policy = assume_none_within_tolerance` | 1, 0 | `assumed_none_within_tolerance` | **False** |
+| `NO_DISCONTINUITY`, `entitlement_absence_policy = unknown` | NaN (`ENTITLEMENT_ABSENCE_NOT_VERIFIED`) | — | False |
+| Everything else | NaN | — | False |
 
-**The witness is unreliable** (reason codes in `ca_reasons`) in any of these cases:
+`entitlement_absence_policy` is required (open decision **C8**).
 
-| Reason code | Condition |
-|---|---|
-| `FIRST_OBSERVATION` | First row of the symbol |
-| `AFTER_GAP` | The previous row is not the previous market session: missing session, suspension or delisting |
-| `VENUE_TRANSFER` | Venue changed since the previous row |
-| `RESET_CONTEXT` | Dated reset metadata: first trading day, relisting, resumption, transfer |
-| `REF_MISSING` / `REF_NONPOSITIVE` | Reference price absent or ≤ 0 |
-| `REF_BASIS_UNKNOWN` | Reference convention for this row is unknown |
-| `BASE_UNAVAILABLE` | Witness base missing or ≤ 0 |
-| `BASE_STALE` | The previous no-trade row's close differs from its own reference |
-| `REF_UNINFORMATIVE` | Traded row with `R_t == C_t` but `R_t ≠ B_t` (`change_text` "0"). Only visible evidence whose implied reference equals `R_t` can resolve this. |
-| `CLOSE_BEYOND_REF_LIMIT` | The close is outside the plausible band around `R_t`. Optional `ref_limit_frac`; the caller may supply PR 3 limits, which are not deployed here. |
+**What an ordinary day does and does not establish.** No discontinuity within tolerance means only that no corporate action changed the reference by more than the tolerance. It is **not** a verified absence of entitlements: a small dividend can round away (test: a 30 VND dividend with a 0.1 tick). Verified absence would need an outcome-independent corporate-action census, which this repository does not have (C6).
 
-**States:**
+## 8. Returns (F1, F2, E4)
 
-| `ca_state` | `ca_category` | Continuity factor `log_k` |
-|---|---|---|
-| `NO_DISCONTINUITY` | ordinary market movement | `0`, established by the witness (half-width recorded) |
-| `CONFIRMED_CORPORATE_ACTION` | confirmed corporate action | `g_t`, when visible evidence implies a reference within tolerance of `R_t` |
-| `REFERENCE_DISCONTINUITY_UNKNOWN_CAUSE` | reference discontinuity, unknown cause | policy C1 (below) |
-| `CORPORATE_ACTION_FACTOR_NOT_IDENTIFIED` | insufficient information | policy C1. Covers evidence of `other` actions, or a split combined with another action. |
-| `EVIDENCE_REFERENCE_MISMATCH` | insufficient information | UNKNOWN |
-| `EVIDENCE_WITHOUT_DISCONTINUITY` | insufficient information | UNKNOWN |
-| `CONTRADICTORY_EVIDENCE` | insufficient information | UNKNOWN. Same action group with different terms, or a split plus a reverse split. |
-| `UNRELIABLE_REFERENCE` | unreliable reference | UNKNOWN |
-| `INSUFFICIENT_INFORMATION` | insufficient information | UNKNOWN. Invalid close, unknown venue, or date not in the calendar. |
+**Link.** `link_i` holds when all of the following are true:
+- row i−1 is the previous row in the supplied frame and is the previous market session in `sessions` (**recomputed**; the stored `contiguous` flag is not trusted on its own);
+- the predecessor is the same row, with the same close, that the classification used.
 
-**`unexplained_gap_policy`** (required; no default; **open decision C1**):
-- `unknown`: both policy states give UNKNOWN. A reference discontinuity is never treated as an adjustment without evidence.
-- `reference_implied_continuity`: `log_k = g_t`, the exchange's own adjustment, with `factor_basis = reference_only_*`. A **positive** gap without evidence stays UNKNOWN. This is a price-continuity convention only: the state is **not** `CONFIRMED`, and split-adjusted and total returns remain UNKNOWN.
+**Interior row loss, reordering or revision.** Missing interior rows, reordering, or a predecessor whose close was revised all raise **`ClassificationIntegrityError`** (F2). A truncated head is allowed: its first row has no link (`PREDECESSOR_NOT_SUPPLIED`).
 
-UNKNOWN is NaN. No factor is ever filled with `0` (log) or `1.0` (ratio). `share_multiplier` and `cash_price_units` are NaN unless identified.
-
-## 4. Evidence schema (`CA_EVIDENCE_COLUMNS`)
-
-`evidence_id, symbol, ex_date, action_type, cash_vnd_per_share, stock_ratio, split_ratio, rights_ratio, rights_price_vnd, published_date, published_basis, source_ref, evidence_status, notes`
-
-- `action_type` ∈ `cash_dividend, stock_dividend, bonus_issue, stock_split, reverse_split, rights_issue, other`. There is one action per row; same-date actions go in separate rows and are composed.
-- **Terms are per pre-event share.**
-  - Cash and rights subscription prices are in VND, converted with `price_unit_vnd`.
-  - `stock_ratio` = new shares per old share.
-  - `split_ratio` = post-event shares per pre-event share: greater than 1 for a split, in (0, 1) for a reverse split.
-  - `rights_ratio` = rights shares per old share.
-- `published_date` is the publication date of **this** document, and needs a `published_basis`. It is the event's `known_date` source. Using the ex-date instead would backdate; mutation M4 shows this is caught.
-- `evidence_status` uses the PR 3 evidence ranks; `min_evidence` is required (E1 open).
-- Duplicates (same group, same terms, several sources) are merged. Contradictions fail closed.
-- **Attachment is exact.** A document attaches only to the row of its symbol whose date **equals** `ex_date`. It is **never redated** to another session (round-1 fix). Otherwise it stays **pending**: in the event table, state `EVIDENCE_EX_DATE_NOT_OBSERVED`, factor UNKNOWN. The reason is one of:
-  - `EX_DATE_NOT_A_MARKET_SESSION`: weekend or holiday;
-  - `NO_SYMBOL_ROW_ON_EX_DATE`: a session without a row for the symbol;
-  - `EX_DATE_AFTER_CUTOFF`: advance notice.
-
-  The next observed row is classified without the document. A corrected document naming the right session revises the event only from the correction's own publication date.
-- **Validation cannot be bypassed.** `validate_ca_evidence` returns an immutable `ValidatedEvidence`. Every entry point re-validates from the raw columns, so `evidence_rank` and the parsed dates are always recomputed. A frame with extra or derived columns (for example a supplied `evidence_rank`) is rejected with `CAEvidenceError`. Tampering with `ValidatedEvidence.table` has no effect.
-
-**Implied (theoretical) reference** used for the consistency check, with base `B`, cash `D`, stock ratio `s`, split ratio `m`, rights `r` at price `p`:
-
-| Event | `R*` |
-|---|---|
-| Cash | `B − D` |
-| Stock dividend / bonus | `B / (1 + s)` |
-| Split / reverse split | `B / m` |
-| Rights | `(B + p r) / (1 + r)` (theoretical ex-rights price) |
-| Cash + stock | `(B − D)/(1 + s)` **or** `B/(1 + s) − D`. The order is not established, so both are checked (`FORMULA_ORDER_AMBIGUOUS`). |
-| Any combination with rights | `(B − D + p r) / (1 + s + r)` (modelling convention) |
-| `other`, or split combined with another action | not identified |
-
-The single-component rows are arithmetic identities. **No regulatory document defining the exchange's formula was read in this PR.** The combined-event rows are conventions used only as a consistency check (open decision C4).
-
-## 5. Returns: definitions and the no-double-counting identity
-
-For consecutive-session rows `i−1, i` of one symbol (otherwise every component is NaN):
+**Components** (all NaN without a link):
 
 ```
 raw_i   = log(C_i / C_{i−1})
-cont_i  = raw_i − log_k_i                         price continuity (exchange-reference convention)
-split_i = log(C_i · m_i / C_{i−1})                share-count-only adjustment
-tr_i    = log((C_i · m_i + D_i) / C_{i−1})        cash-inclusive total shareholder return
+cont_i  = raw_i − log_k_i                                   price continuity (exchange-reference convention)
+split_i = log(m_i C_i / C_{i−1})                             share-count adjustment
+gent_i  = log((m_i C_i + D_i) / C_{i−1})                     single-period gross entitlement return
+ret_X(t) = Σ_{i ∈ (j, t]} X_i   over the traded-to-traded span (NaN if any term is NaN)
 ```
 
-- On `NO_DISCONTINUITY` rows, `m = 1` and `D = 0` (established), so all four components are equal.
-- On `CONFIRMED` rows, `m` and `D` come from the evidence. `split_i` and `tr_i` are identified only when the event has no rights or `other` component.
+**No double counting.** Each factor belongs to its own row, and spans sum rows `(j, t]`. This is tested; mutant M8 is caught.
 
-For a traded row t with previous traded row j, the return over the span is
+**Three economic objects.** They are not interchangeable:
 
-```
-ret_X(t) = Σ_{i ∈ (j, t]} X_i     (NaN if any term is NaN)
-```
+| Object | Column / function | Meaning | Not |
+|---|---|---|---|
+| Single-period gross entitlement return | `ret_gross_entitlement` (`ret_gross_entitlement_basis = single_period_gross_entitlement_ex_date_accrual`) | `(m C_t + D)/C_prev` for one link, ex-date accrual | Not "total shareholder return" |
+| Hypothetical reinvested index | `index_reinvested_hypothetical` (chained `gent`) | Every entitlement reinvested at the ex-date close | Not executable |
+| Hypothetical cash-retaining account | `entitlement_account(series, symbol, start)` (`account_basis = hypothetical_buy_and_hold_cash_retained_ex_date_accrual`) | Shares multiplied by `m`; cash `D × shares` retained uninvested | Not investor P&L |
 
-so `ret_continuity(t) = log(C_t / C_j) − Σ_{i ∈ (j, t]} log_k_i`.
+**Worked example** (ASTRA): 100 → 90 with D = 10, then 99.
+- The index gives +10%.
+- The account gives 109/100 = +9%.
 
-**No double counting.**
-- Each factor `log_k_i` belongs to exactly one row: the row whose reference carries it.
-- The day after an event, the base is already the post-event close, so `g ≈ 0`.
-- Events on no-trade rows inside a span are applied once.
-- The tests check the identity across consecutive and closely spaced events, and mutation M8 shows a second application would be caught.
+**Excluded from all three:** payment dates, withholding tax (5% for individuals), delivery and settlement lags, tradability and rights decisions. **None of the three is executable investor P&L.**
 
-**With `prev_close` basis:** `cont_i = log(C_i / R_i)`, the move against the exchange reference.
-
-**Continuity is not total return.** For a cash dividend:
+**Continuity vs gross entitlement for a cash dividend:**
 
 ```
-cont − tr = log( C · B / ((B − D)(C + D)) )
+cont − gent = log(C B / ((B − D)(C + D)))
 ```
 
-This is second order but not zero. `ret_continuity` is therefore never labelled a total return.
+## 9. Levels
 
-**Total-return convention (open decision C5):**
-- The dividend is credited on the ex-date at the ex-date close. Payment-date timing, reinvestment and the 5% dividend withholding tax for individuals are **not** modelled.
-- Rights: the holder's economic return depends on subscription and transfer decisions, so `tr` is UNKNOWN.
+`level_continuity_t = C_t · exp(−Σ_{segment, s < i ≤ t} log_k_i)`
 
-## 6. Forward-cumulative levels
+- The level is forward-cumulative and anchored at its segment start.
+- A segment break occurs at an unknown factor or a broken link.
+- Round trip and composition are tested; mutant M2 (backward accumulation) is caught.
 
-```
-level_continuity_t = C_t · exp( − Σ_{i ∈ segment, s < i ≤ t} log_k_i )
-```
+## 10. APIs
 
-- The level is anchored at the first row `s` of its segment (`level_segment`, numbered within the symbol).
-- A new segment starts at every row whose `log_k` is UNKNOWN (including the first row) and at every broken consecutive-session link.
-- A factor established at t changes levels **only on or after t**: earlier levels are unchanged when an event at t is added or classified. This is tested; mutation M2 (backward accumulation) fails 34 tests.
-- Levels are comparable only within a segment.
-- Round trip: `C_t = level_t · exp(Σ log_k)`.
-- Composition: `Π k = exp(Σ log k)`.
-- Summed continuity returns equal the log level change (tested to 1e-10).
-
-## 7. As-of, cutoff vintage, event table, final view
-
-| Function | Knowledge used | Use |
+| Function | Knowledge | Use |
 |---|---|---|
-| `classify_asof` | Each row at its own decision time: rows ≤ t, evidence published ≤ t; `knowledge_time = date` | **The causal series. The only feature-safe classification** (`feature_safe = True`). No `asof` argument. |
-| `build_pit_series` / `reconstruct_series` | Decision-time only | **Feature path.** `reconstruct_series` raises `RevisionNotFeatureSafe` unless every row has `pit_status = decision_time`, `feature_safe = True` and `knowledge_time == date`. `build_pit_series` has no `asof` argument. |
-| `classify_cutoff_vintage(rows, evidence, c)` | Rows ≤ c (later rows raise), evidence published ≤ c | Revision: earlier rows may reflect later knowledge. `feature_safe = False`; refused by the feature path. |
-| `revision_series_at(rows, evidence, c)` | As the cutoff vintage | Revision-only returns and levels. Every derived column is prefixed `rev_` (including `rev_knowledge_time` and `rev_feature_safe = False`), and `rev_` columns are rejected by the feature path. Usable only by a computation performed at time ≥ c, never as the historical value of an earlier row. |
-| `event_table_asof(rows, evidence, c)` | Rows ≤ c, evidence published ≤ c | **Interface for the later integration PR.** Bitemporal: one row per (event, vintage), with `known_date` and `valid_until`; `pit_status` is `AS_OF_EVENT_DATE` or `REVISED_BY_LATER_EVIDENCE`; pending evidence is reported as `EVIDENCE_EX_DATE_NOT_OBSERVED` with its pending reason. A feature at time t may use a vintage only if `known_date ≤ t`. |
-| `final_classification` | All evidence, including undated documents | **Retrospective diagnostic.** `final_*` columns and `final_known_date` (NaT if a used document's date is unknown). Rejected by every decision-time entry point. |
+| `classify_asof`, `build_pit_series`, `reconstruct_series(…, sessions=…)` | Decision time of each row | **Feature path** (`feature_safe = True`, conditional on the input vintage). `reconstruct_series` raises `RevisionNotFeatureSafe` for anything else. |
+| `classify_cutoff_vintage(c)`, `revision_series_at(c)` | Everything available by c's decision instant | Revisions only (`feature_safe = False`, `rev_*`) |
+| `event_table_asof(c)` | Rows ≤ c; evidence and rules available by c; calendar ≤ c | Bitemporal event table for the integration PR |
+| `final_classification` | Everything | Retrospective diagnostic (`final_*`) |
+| `entitlement_account` | A decision-time series | Hypothetical cash-retaining account |
 
-Not wired: `hosefeat/obs.py` still reads the global file (legacy, unchanged). Passing `event_table_asof` output to a new `build_obs(..., adj_events=...)` is reserved for the integration PR.
+**Event table (F4).**
+- **Row vintages.** The decision vintage at the event date, plus one at the availability session of each later document or rule that changes the classification.
+- **Membership is vintage-local.** A vintage is a member iff it is not `NO_DISCONTINUITY`, or an earlier vintage of the same row was a member (the return to ordinary is then recorded).
+- **`valid_until`** is the next member's `known_date` if ≤ cutoff, else NaT.
+- **Pending vintages,** per document-action whose ex-date row is not observed:
+  - `EX_DATE_NOT_YET_OBSERVED` until the first session ≥ `ex_date`;
+  - then `EX_DATE_NOT_A_MARKET_SESSION` or `NO_SYMBOL_ROW_ON_EX_DATE`;
+  - ending when the row is observed or the document is superseded.
+- **Invariant (tested on every cutoff pair):** `table(t)` equals the as-of-t projection of any later table, i.e. rows with `known_date ≤ t`, with `valid_until > t` replaced by NaT.
 
-## 8. What can be reconstructed from the available observations
+## 11. Reconstructability, open decisions, limitations
 
-Available observations (per the audit): raw OHLC, volume, `change_text`, and, if supplied, dated evidence. **The repository contains no dated corporate-action calendar.**
+**What can be reconstructed:**
 
-| Quantity | Reference witness only (no evidence) | With dated, consistent evidence |
+| Quantity | Reference only | With dated, consistent, exact-session evidence |
 |---|---|---|
-| "Something happened" vs ordinary move | Yes: a reference discontinuity, cause unknown | Yes |
-| Event type (cash vs stock vs rights) | **No.** A −x% reference gap fits cash, stock, rights or an error. | Yes |
-| Price-continuity factor `k` | Only under C1 = `reference_implied_continuity` (negative gaps), as a convention; strict policy → UNKNOWN | Yes, for cash, stock dividend, bonus, split, reverse split, rights, cash + stock, and with-rights combinations (reference-consistent) |
-| Split-adjusted return | **No** | Cash, stock, bonus, split, reverse split, cash + stock |
-| Cash-inclusive total return | **No** | Cash, stock, bonus, split, reverse split, cash + stock (ex-date convention) |
-| Rights issues: economic return | No | **No** (UNKNOWN: depends on holder decisions) |
-| `other` actions (mergers, swaps, spin-offs), or a split combined with another action | No | **No** (factor not identified) |
-| Events after a missing session, suspension, venue transfer, relisting, or on a first trading day | No | **No** (reference reset; UNKNOWN) |
-| Events where reference == close on a traded row | No | Only if the evidence-implied reference equals it |
-| Erroneous reference within the price band | Indistinguishable from an unexplained event: UNKNOWN (strict) or accepted as continuity (C1 convention) | Detected as mismatch |
+| Discontinuity vs ordinary move | Yes | Yes |
+| Event type | No | Yes |
+| Price-continuity factor | Only as convention C1 = `reference_implied_continuity` | Cash, stock, bonus, split, reverse split; rights **only with an applicable dated rule** |
+| Split-adjusted / gross entitlement return | Only under C8 = assumed absence (labelled assumed) | Cash, stock, bonus, split, reverse split (single group) |
+| Combined events (e.g. cash + stock), `other`, rights economics | No | **No** (UNKNOWN) |
+| Events after gaps, transfers, relisting, first days; non-session ex-dates | No | **No** (UNKNOWN / pending) |
 
-**Practical consequence.** Without a dated evidence table, the strict policy makes every reference discontinuity UNKNOWN. Returns spanning ex-dates are then unusable. This is the honest PIT state of the current data and is a decision for the user (C1 / C6).
-
-## 9. Open decisions (not approved)
+**Open decisions (none approved):**
 
 | Id | Decision | Current implementation |
 |---|---|---|
-| C1 | Unexplained reference discontinuity: `unknown` vs `reference_implied_continuity` | Required argument; both tested |
-| C2 | `ref_tolerance_abs` (tick and `change_text` precision; tick regimes from PR 3) | Required argument; tests use 0.051 thousand VND with a 0.1 tick |
-| C3 | Dated per-venue reference convention (`prev_close` vs `prev_average`) for HOSE, HNX and UPCoM | Explicit per-row `ref_basis`; **no dates asserted** |
-| C4 | Combined-event reference formulas (ordering of cash, stock and rights) | Both cash + stock orders checked; combinations with rights use one convention; `other` not identified |
-| C5 | Total-return conventions: ex-date vs payment date, taxes, rights | Ex-date credit, untaxed; rights UNKNOWN |
-| C6 | Source of dated corporate-action evidence (exchange notices, issuer disclosures), evidence level and publication-date rules | Schema only; **no real evidence table is committed** |
-| C7 | Evidence-only factors across gaps (pure share-count events are computable without prices) | Not used: gap → UNKNOWN |
-| E1 | Minimum evidence level (shared with PR 3) | Required argument |
+| C1 | Unexplained discontinuity: `unknown` / `reference_implied_continuity` | Required |
+| C2 | Reference tolerance | Required (tests: 0.051 with a 0.1 tick) |
+| C3 | Dated per-venue reference convention | Explicit per-row `ref_basis`; no dates asserted |
+| C4 | Combined-event reference formulas | **Disabled** (UNKNOWN) |
+| C5 | Gross entitlement conventions (accrual date, taxes, payment, reinvestment) | Named labels only; nothing executable claimed |
+| C6 | Evidence source, census and authenticity | Schema only; no real evidence committed |
+| C7 | Evidence-only factors across gaps | Not used |
+| C8 | Entitlement absence: `unknown` / `assume_none_within_tolerance` | Required |
+| C9 | Decision instant (Asia/Ho_Chi_Minh, `HH:MM`) per period/venue | Required; one value per call; historical session close times not researched |
+| E1 | Minimum evidence (shared with PR 3) | Required |
+| — | Rights rules (venue, period, threshold behaviour) | Schema only; **no rule committed**, so rights fail closed |
 
-## 10. Limitations
+**Limitations:**
+- Synthetic only; real `change_text` quirks are uncharacterised.
+- PIT guarantees are only as good as the input vintages (see the top of this document).
+- Within-band erroneous references are indistinguishable without evidence. `REF_UNINFORMATIVE` loses genuine ex-dates that have no evidence.
+- One decision instant per call. Historical changes in session close times (C9) and venue-specific clocks are not modelled.
+- The event table's pending reason after the ex-date relies on the supplied calendar being complete up to the cutoff.
+- Python loops over evidence and vintages; full-panel performance is untested.
 
-- **Synthetic only.** No real data was read. Real CafeF `change_text` quirks beyond those simulated (stale, zero, average-price conventions, unit changes) are not characterised.
-- **Within-band erroneous references.** Under C1 = `reference_implied_continuity`, an error within the band is indistinguishable from an unexplained event, and the later reversion is not used, because that would be retrospective. This is documented by a test, not solved.
-- **`REF_UNINFORMATIVE` loses genuine ex-dates** where the close equals the adjusted reference and no evidence exists (fail closed).
-- **Tolerance vs small dividends.** A corporate action whose reference change is ≤ the tolerance is indistinguishable from no event. `NO_DISCONTINUITY` carries `log_k_halfwidth` for that reason.
-- **Average-price conventions** need `avg_price` from the caller. The module does not derive VWAP from value and volume (unit conventions unverified).
-- **Final view** differs from as-of only through evidence visibility. It does not use later market rows.
-- **Performance.** Per-row evidence composition is a Python loop, which is fine for sparse evidence but untested at full-panel scale.
+## 12. ASTRA remediation matrix (audit of 09ea70a)
+
+Counterexamples were reproduced on `09ea70a` before editing (scratchpad script `repro_astra.py`; the outputs are quoted in CHANGELOG.md). Every row below has a red-to-green test in `tests/test_pit_corporate_actions.py`.
+
+| Id | Original failure on 09ea70a | Correction | Acceptance test(s) | Residual uncertainty |
+|---|---|---|---|---|
+| F1 | Gap + venue change + R = C with a matching split document → `CONFIRMED`; split and tr components were 0 without a link | `REF_UNINFORMATIVE` is resolvable only as the sole flag (flags evaluated independently); every component requires `link` | `test_astra_f1_*` (4 combined flags × 2 policies; original counterexample; extra-session link) | Other flags are trusted as computed from the supplied rows |
+| F2 | Deleting the split row from 100 → 50 → 52 manufactured a −65.4% return | Adjacency is recomputed from `sessions`; the classified predecessor (date and close) is verified; interior loss raises `ClassificationIntegrityError` | `test_astra_f2_*` (deletion, revised close, stale `contiguous`, truncated head, shuffled order) | Integrity checks cover adjacency and predecessor close, not authenticity of the frame |
+| F3 | Rows with `feature_safe = False`, a later `knowledge_time` or `pit_status = cutoff_vintage` were relabelled feature-safe | Upstream provenance is validated, never overwritten; `row_available_at` is checked against the decision instant; `input_vintage` is required; duplicate vintages are rejected | `test_astra_f3_*` | Depends on truthful upstream metadata; `caller_asserted_pit` is labelled as such |
+| F4 | A later document created event-table membership dated before it (decision vintage of an ordinary row) | Vintage-local membership; pending vintages; `valid_until` capped at the cutoff | `test_astra_f4_*` (specific case; all cutoff pairs × 2 policies) | Projection invariance assumes the same rows ≤ t and calendar ≤ t in both tables |
+| F5 | A date-only document published on the ex-date confirmed the event at that session | Asia/Ho_Chi_Minh decision clock; timestamps with offset; date-only → next session | `test_astra_f5_*` (8 timestamp cases, explicit clock, validation, perturbation after the cutoff instant) | C9 not researched; one clock per call |
+| E1 | Cash + stock matched `B/(1+s) − D` and was `CONFIRMED` | Combined groups → `NOT_IDENTIFIED`; units defined per pre-event share | `test_astra_e1_*` | Combined events stay UNKNOWN until a verified formula exists |
+| E2 | Rights TERP applied above the reference without any rule (log_k > 0) | Rights gated on dated venue rules (below / at / above); no rule → UNKNOWN | `test_astra_e2_*` | No real rule committed; rule content would need primary sources |
+| E3 | Two distinct D = 30 entitlements collapsed into one (−2% instead of +1%) | `document_id` / `action_id`, supersession, ambiguity check | `test_astra_e3_*` | Action identity depends on the evidence provider |
+| E4 | Chained `log((mC+D)/C)` labelled "total shareholder return" (+10% vs +9% cash retained) | Renamed to a single-period gross entitlement; hypothetical index and account separated | `test_astra_e4_*` | No executable P&L (payment, tax, delivery) |
+| E5 | Ordinary rows released `D = 0`, `m = 1` as if verified | Absence policy (C8); `entitlement_basis` / `entitlement_verified`; small undetected dividends labelled | `test_astra_e5_*` | No census to verify absence |

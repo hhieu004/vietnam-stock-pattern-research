@@ -14,9 +14,9 @@ import pandas as pd
 TICK = 0.1
 UNIT_VND = 1000.0
 SESSIONS = pd.bdate_range("2015-01-05", "2016-12-30")
-EV_COLS = ["evidence_id", "symbol", "ex_date", "action_type", "cash_vnd_per_share", "stock_ratio", "split_ratio",
-           "rights_ratio", "rights_price_vnd", "published_date", "published_basis", "source_ref", "evidence_status",
-           "notes"]
+EV_COLS = ["document_id", "action_id", "supersedes_document_id", "symbol", "ex_date", "action_type",
+           "cash_vnd_per_share", "stock_ratio", "split_ratio", "rights_ratio", "rights_price_vnd", "published_date",
+           "published_basis", "available_at", "available_at_basis", "source_ref", "evidence_status", "notes"]
 
 
 def rnd(x):
@@ -73,11 +73,16 @@ def make_symbol(symbol="S1", start=0, n=80, p0=50.0, seed=1, events=None, venue=
     return pd.DataFrame(out)
 
 
-def ev_row(eid, symbol, ex_date, action_type, published, status="SECONDARY_CONTEMPORANEOUS", **terms):
+def ev_row(doc, symbol, ex_date, action_type, published, status="SECONDARY_CONTEMPORANEOUS", action=None,
+           supersedes="", available_at="", **terms):
+    """One SYNTHETIC statement of document `doc` about action `action` (default: the document id). published is the
+    document date (date-only availability = next session); available_at an ISO timestamp with offset."""
     r = {c: "" for c in EV_COLS}
-    r.update({"evidence_id": eid, "symbol": symbol, "ex_date": str(pd.Timestamp(ex_date).date()),
-              "action_type": action_type, "published_date": "" if published is None else str(pd.Timestamp(published).date()),
-              "published_basis": "" if published is None else "synthetic", "source_ref": f"SYNTHETIC {eid}",
+    r.update({"document_id": doc, "action_id": action or doc, "supersedes_document_id": supersedes, "symbol": symbol,
+              "ex_date": str(pd.Timestamp(ex_date).date()), "action_type": action_type,
+              "published_date": "" if published is None else str(pd.Timestamp(published).date()),
+              "published_basis": "" if published is None else "synthetic", "available_at": available_at,
+              "available_at_basis": "synthetic timestamp" if available_at else "", "source_ref": f"SYNTHETIC {doc}",
               "evidence_status": status, "notes": "SYNTHETIC"})
     for k, v in terms.items():
         r[k] = str(v)
@@ -96,8 +101,8 @@ def make_panel(seed=3):
     # A: cash dividend (on-time evidence), later 2:1 split (late evidence), then 20% stock dividend (no evidence)
     a = make_symbol("A", 0, 480, 52.0, seed, {60: cash(2_000), 200: split(2), 330: stock(0.2)}, no_trade=(100, 101))
     parts.append(a)
-    ev += [ev_row("A-CASH", "A", S[60], "cash_dividend", S[40], cash_vnd_per_share=2000),
-           ev_row("A-CASH-DUP", "A", S[60], "cash_dividend", S[45], cash_vnd_per_share=2000),
+    ev += [ev_row("A-CASH", "A", S[60], "cash_dividend", S[40], action="A-DIV", cash_vnd_per_share=2000),
+           ev_row("A-CASH-DUP", "A", S[60], "cash_dividend", S[45], action="A-DIV", cash_vnd_per_share=2000),
            ev_row("A-SPLIT", "A", S[200], "stock_split", S[230], split_ratio=2)]
     # B: rights issue (evidence), reverse split (evidence), suspension gap, resumption
     b = make_symbol("B", 0, 480, 8.0, seed + 1, {90: rights(0.2, 10_000), 250: split(0.1)}, drop=range(300, 320))
@@ -111,8 +116,8 @@ def make_panel(seed=3):
     parts.append(c)
     ev += [ev_row("C-MIX-CASH", "C", S[120], "cash_dividend", S[100], cash_vnd_per_share=1000),
            ev_row("C-MIX-STOCK", "C", S[120], "stock_dividend", S[101], stock_ratio=0.1),
-           ev_row("C-CASH-1", "C", S[260], "cash_dividend", S[240], cash_vnd_per_share=1500),
-           ev_row("C-CASH-2", "C", S[260], "cash_dividend", S[241], cash_vnd_per_share=1200),
+           ev_row("C-CASH-1", "C", S[260], "cash_dividend", S[240], action="C-DIV", cash_vnd_per_share=1500),
+           ev_row("C-CASH-2", "C", S[260], "cash_dividend", S[241], action="C-DIV", cash_vnd_per_share=1200),
            ev_row("C-NT", "C", S[380], "cash_dividend", S[370], cash_vnd_per_share=500)]
     # D: venue transfer at offset 200 (HNX -> HOSE), closely spaced events (offsets 300, 302), late listing
     d1 = make_symbol("D", 50, 150, 20.0, seed + 3, {100: cash(800)}, venue="HNX")

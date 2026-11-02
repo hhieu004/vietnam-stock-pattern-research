@@ -135,6 +135,77 @@ Original mutants, rerun:
 
 C1–C7 and E1 remain unapproved.
 
+### PR 4 remediation after ASTRA NO-GO (audit of 09ea70a; GPT-6 withdrew its technical GO)
+
+**Reproduced before editing** (synthetic counterexamples run on the unmodified `09ea70a`):
+```
+F1: state=CONFIRMED_CORPORATE_ACTION reasons=AFTER_GAP|VENUE_TRANSFER|REF_UNINFORMATIVE|REF_UNINFORMATIVE_RESOLVED_BY_EVIDENCE log_k=-0.6931 raw_log_i=nan split_log_i=0.0000 tr_log_i=0.0000
+F2: full ret_continuity@S3=0.0372; after deleting split row: ret_raw@S3=-0.6539 ret_continuity@S3=-0.6539 (manufactured)
+F3: accepted; output feature_safe=[True] knowledge_time==date: True
+F4: table@S15 rows for S10: 0; table@S30 rows with known_date<=S15 for S10: 1 (valid_until=[Timestamp('2015-02-02 00:00:00')])
+F5: published (date only) on the ex-date itself -> decision-time state=CONFIRMED_CORPORATE_ACTION
+Econ1: R=26.3 matches only B/(1+s)-D=26.273 (not (B-D)/(1+s)=26.364) -> state=CONFIRMED_CORPORATE_ACTION reasons=FORMULA_ORDER_AMBIGUOUS
+Econ1b: rights price 25.0 > reference 20.0: TERP=21.667 (> B) -> state=CONFIRMED_CORPORATE_ACTION log_k=0.0816
+Econ2: two distinct D=30 (true R=940) but R observed 970 matches ONE D -> state=CONFIRMED_CORPORATE_ACTION ret_total=-0.0200 (one entitlement 980/1000=-2%; two would be 1010/1000=+1%)
+Econ3: chained ret_total over 100->90(+10)->99 = +0.1000 labelled 'total shareholder return'; cash-retaining wealth = 109/100-1 = +0.0900
+Econ4: ordinary row: tr_identified=True cash=0.0 m=1.0 ret_total=0.0061 (no evidence of absence)
+```
+
+**Same counterexamples on the remediated module** (new API):
+```
+F1: state=UNRELIABLE_REFERENCE reasons=AFTER_GAP|VENUE_TRANSFER|REF_UNINFORMATIVE split_log_i=nan gent_log_i=nan
+F2: raised ClassificationIntegrityError: the classified frame lost rows (or was reordered): a row's predecessor differs from the one it was classified 
+F3: raised InputProvenanceError: input rows marked feature_safe = False (or unknown) cannot enter the feature path
+F4: table@S15 rows for S10: 0; table@S30 rows with known_date<=S15 for S10: 0
+F5: date-only published on the ex-date -> decision-time state=REFERENCE_DISCONTINUITY_UNKNOWN_CAUSE
+Econ1: state=CORPORATE_ACTION_FACTOR_NOT_IDENTIFIED reasons=COMBINED_EVENT_FORMULA_UNSUPPORTED|POLICY_UNKNOWN
+Econ1b: state=CORPORATE_ACTION_FACTOR_NOT_IDENTIFIED reasons=RIGHTS_RULE_UNAVAILABLE|POLICY_UNKNOWN log_k=nan
+Econ2: state=CONTRADICTORY_EVIDENCE reasons=AMBIGUOUS_MULTIPLICITY gross=nan
+Econ3: index_reinvested_hypothetical=1.1000; cash-retaining account value_ratio=1.0900; labels: single_period_gross_entitlement_ex_date_accrual
+Econ4: absence 'unknown': identified=False gross=nan; assumed: basis=assumed_none_within_tolerance verified=False
+```
+
+**Corrections.** Full matrix: `docs/CORPORATE_ACTIONS_PIT.md` §12.
+
+*Five PIT / integrity blockers:*
+- **F1.** Unreliability flags are evaluated independently. `REF_UNINFORMATIVE` is resolvable only when it is the **sole** flag. Every return component (raw, continuity, split-adjusted, gross entitlement) requires a verified link.
+- **F2.** `reconstruct_series(..., sessions=...)` recomputes adjacency from the calendar and verifies each row's classified predecessor (date and close). Interior row loss, reordering or a revised predecessor value raises `ClassificationIntegrityError`. A truncated head gives `PREDECESSOR_NOT_SUPPLIED`.
+- **F3.** Upstream `feature_safe`, `pit_status`, `knowledge_time` and `row_available_at` are validated, never overwritten (`InputProvenanceError`). `input_vintage` is required (`verified_per_row` or `caller_asserted_pit`), and outputs carry `input_vintage_basis`. PIT guarantees are stated as conditional on trustworthy input vintages.
+- **F4.** Event-table membership is vintage-local. Pending documents are vintages (`EX_DATE_NOT_YET_OBSERVED` → `EX_DATE_NOT_A_MARKET_SESSION` / `NO_SYMBOL_ROW_ON_EX_DATE`, ending at observation or supersession). `valid_until` is capped at the cutoff, so `table(t)` equals the as-of-t projection of any later table, including membership and provenance.
+- **F5.** Decision instant = session date + `decision_time_local` (Asia/Ho_Chi_Minh; required, open decision C9). `available_at` must be ISO 8601 with a UTC offset. Date-only documents (and rights rules) are usable from the **next** session.
+
+*Economic contract:*
+- **E1.** The cash + stock "match either formula" path is removed. Combined groups, `other` actions and several rights actions are `NOT_IDENTIFIED`. Units are per pre-event share.
+- **E2.** Rights reference effects come only from dated, visible, venue-specific rules (`validate_rights_rules`; below / at / above the `witness_base` threshold). **No rule is committed**, so rights fail closed. Rights never identify split-adjusted or gross-entitlement returns.
+- **E3.** New schema with `document_id`, `action_id`, `supersedes_document_id`, `available_at` and `available_at_basis`.
+  - Multiple documents for one action count once and must agree.
+  - Distinct actions are composed.
+  - Identical-term actions that are not co-listed in one document are `AMBIGUOUS_MULTIPLICITY`.
+  - Supersession is dated, and amendments may move the ex-date.
+  - Amendment by below-minimum evidence fails closed.
+  - Validation covers uniqueness, per-action identity, per-document consistency, supersession targets and order, and cycles.
+- **E4.** `ret_total` / `tr_*` are replaced by `ret_gross_entitlement` (single-period gross entitlement, ex-date accrual), `index_reinvested_hypothetical` (chained) and `entitlement_account()` (hypothetical cash-retaining buy-and-hold). No investor-P&L or "total shareholder return" claim is made.
+- **E5.** `entitlement_absence_policy` is required (open decision C8). Ordinary rows report `entitlement_basis = assumed_none_within_tolerance` with `entitlement_verified = False`, or are UNKNOWN. Small undetected dividends are documented.
+
+**Tests.** `tests/test_pit_corporate_actions.py` was rewritten: 151 tests, all earlier coverage adapted to the new API, plus red-to-green tests for every ASTRA counterexample. These include:
+- combined-flag tests;
+- row-deletion and stale-flag tests;
+- same-row revision tests;
+- event-table projection invariance on every cutoff pair, under both policies, with and without late documents straddling each cutoff;
+- after-close and timezone publication tests;
+- action/document identity tests;
+- economic identities (index +10% vs account +9%; one vs two entitlements −2% / +1%);
+- prefix invariance (10 cutoffs × 2 policies), future OHLCV/metadata perturbation (9 × 2) and timestamp perturbation.
+
+`tests/synthetic_corporate_actions.py` was updated for the new evidence schema.
+
+**Mutation check** (35 mutants on isolated scratch copies with the full source tree; failing tests out of 151):
+_Results are added in the follow-up commit after the run completes._
+
+**Rerun:** **528 passed, 4 skipped** (377 earlier + 151). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
+
+C1–C9, E1 and the rights rules remain unapproved.
+
 ## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
 
 Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:
