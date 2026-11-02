@@ -200,7 +200,45 @@ Econ4: absence 'unknown': identified=False gross=nan; assumed: basis=assumed_non
 `tests/synthetic_corporate_actions.py` was updated for the new evidence schema.
 
 **Mutation check** (35 mutants on isolated scratch copies with the full source tree; failing tests out of 151):
-_Results are added in the follow-up commit after the run completes._
+| Mutant | Failing tests (of 151) |
+|---|---|
+| F1 flags OR-aggregated before excluding REF_UNINFORMATIVE (09ea70a behaviour) | 4 |
+| F1 split / gross entitlement computed without link | 1 |
+| F2 classified-predecessor check removed | 1 |
+| F2 adjacency not recomputed (stale contiguous trusted) | 2 |
+| F2 predecessor close not verified | 1 |
+| F3 upstream feature_safe / pit_status / knowledge_time ignored | 3 |
+| F3 row_available_at after the decision instant accepted | 1 |
+| F4 membership if event-like in any vintage (09ea70a behaviour) | 3 |
+| F4 pending reasons use the calendar beyond the cutoff | 5 |
+| F5 date-only evidence usable on its publication day | 7 |
+| F5 decision instant ignored (end of day) | 8 |
+| E1 cash+stock alternative formula accepted | 1 |
+| E2 rights TERP without a rule | 5 |
+| E3 ambiguous multiplicity not checked | 1 |
+| E3 supersession ignored | 2 |
+| E3 same-type actions collapsed | 2 |
+| E4 account reinvests cash (index labelled as account) | 1 |
+| E5 absence policy ignored (always assumed) | 2 |
+| E5 assumed absence reported as verified | 2 |
+| M1 future-fitted factor (next close) | 21 |
+| M2 backward accumulation | 34 |
+| M3 post-event median | 23 |
+| M4 evidence visible from ex-date (backdating) | 39 |
+| M5 unknown factor filled with 0 | 2 |
+| M6 every discontinuity treated as a corporate action | 16 |
+| M7 adjusted_close rejection disabled | 1 |
+| M8 factor double-counted on the next row | 4 |
+| M9 close used instead of the reference | 13 |
+| M10 session contiguity ignored at classification | 4 |
+| R1 evidence attached to the next observed row | 6 |
+| R2 supplied evidence_rank trusted | 1 |
+| R2b ValidatedEvidence.table trusted without re-validation | 8 |
+| R3 feature-path guard removed | 1 |
+| R3b knowledge_time not checked | 1 |
+| R3c revision columns not prefixed | 1 |
+
+**All 35 mutants were caught.** Caught by exactly one targeted test (12): F1b, F2a, F2c, F3b, E1, E3a, E4, M7, R2, R3, R3b, R3c. These have no redundant second detector. The F4a projection test was strengthened during this round, from 1 to 3 detecting tests, by adding documents that straddle each cutoff.
 
 **Rerun:** **528 passed, 4 skipped** (377 earlier + 151). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
 
