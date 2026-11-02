@@ -304,6 +304,52 @@ C1–C9, E1 and the rights rules remain unapproved.
 
 **Rerun:** **544 passed, 4 skipped** (377 earlier + 167). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
 
+### PR 4 follow-up: rights-rule expiry provenance (GPT-6 review of f78b5d4)
+
+**Finding.** `_rights_outcome` dropped a rule whenever `effective_end < t`, whether or not that end was public at the historical decision. A later archival update that filled the end of an already-public rule therefore changed earlier as-of results. This is the same-row expiry issue fixed for price limits in PR 3.
+
+**Paired-table counterexample.** Synthetic, reproduced on `f78b5d4` before editing:
+- rule R1 public 2014-01-02, below-threshold `adjust_terp`;
+- rights action at 2015-01-15 with B = 30, r = 0.2, p = 10 and R = 26.7;
+- table B adds `effective_end` = 2014-12-31 with no known date.
+
+```
+A (no end): state=CONFIRMED_CORPORATE_ACTION reasons= log_k=-0.1165
+B (effective_end=2014-12-31, no known date): state=CORPORATE_ACTION_FACTOR_NOT_IDENTIFIED reasons=RIGHTS_RULE_UNAVAILABLE|POLICY_UNKNOWN log_k=nan
+```
+
+After the fix:
+
+```
+A (no end): state=CONFIRMED_CORPORATE_ACTION reasons= log_k=-0.1165
+B (effective_end=2014-12-31, no known date): state=CONFIRMED_CORPORATE_ACTION reasons= log_k=-0.1165
+```
+
+**Fix (option a: independently dated expiry).**
+- Rights rules gain `end_known_date` and `end_known_basis`.
+- As of session k, an end removes a rule only if it was available by k: first session after `end_known_date`.
+- An end with no publication proof is retrospective-only: honoured in `final_classification`, never in as-of decisions, never backdated.
+- A continuing rule plus a differing visible successor gives `RIGHTS_RULE_CONFLICT`.
+- The event table gains revision vintages at end availability.
+- Validation: `end_known_date` needs `effective_end` and a basis, and cannot precede `public_date`.
+- Parsers now treat true missing values (pandas 3) as blank, and the `fillna` dtype warning is fixed.
+- F1–F5 and the economic return contracts are unchanged.
+
+**Tests** (`test_gpt6_rights_rule_*`, 14 new):
+- the exact counterexample;
+- same-row expiry insertion and removal for an undated end, an end known after the decision, and an end known after the window. Each is checked against full decision-time classify and series frames and against cutoff vintages, under both policies;
+- a known end that is applied only from its own availability (cutoff vintages and an event-table revision vintage);
+- an undated end that never creates a revision vintage;
+- the final view honouring the end;
+- an end known before the decision;
+- successor conflict;
+- 3 validation cases.
+
+**Mutation campaign rerun on the final code:** 42 mutants (the earlier 37 plus RX1–RX5).
+_Results are recorded in the follow-up commit after the run completes._
+
+**Rerun:** **558 passed, 4 skipped** (377 earlier + 181). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
+
 ## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
 
 Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:

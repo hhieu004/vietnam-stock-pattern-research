@@ -115,7 +115,7 @@ _GROUP = {"cash_dividend": "cash", "stock_dividend": "stock", "bonus_issue": "st
 _DOC_FIELDS = ("published_date", "published_basis", "available_at", "available_at_basis", "source_ref", "evidence_status")
 
 RIGHTS_RULE_COLUMNS = ["rule_id", "venue", "effective_start", "effective_end", "public_date", "public_date_basis",
-                       "threshold_basis", "below_threshold", "at_threshold", "above_threshold", "source_ref",
+                       "end_known_date", "end_known_basis", "threshold_basis", "below_threshold", "at_threshold", "above_threshold", "source_ref",
                        "evidence_status", "notes"]
 RIGHTS_OUTCOMES = ("adjust_terp", "no_adjustment")
 
@@ -256,7 +256,7 @@ _BLANK = ("", "nan", "NaT", "None", "<NA>")
 
 def _dates(s: pd.Series, col: str, err=CAEvidenceError) -> pd.Series:
     s = s.astype(str).str.strip()
-    blank = s.isin(_BLANK)
+    blank = s.isna() | s.isin(_BLANK)                     # true missing values (pandas 3) are blank too
     bad = ~blank & ~s.str.fullmatch(r"\d{4}-\d{2}-\d{2}")
     if bad.any():
         raise err(f"{col}: non-ISO dates {sorted(set(s[bad]))}")
@@ -269,7 +269,7 @@ _TS_RE = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)"
 def _timestamps(s: pd.Series, col: str, err=CAEvidenceError) -> pd.Series:
     """ISO 8601 timestamps WITH an explicit UTC offset -> tz-aware (Asia/Ho_Chi_Minh). Blank -> NaT."""
     s = s.astype(str).str.strip()
-    blank = s.isin(_BLANK)
+    blank = s.isna() | s.isin(_BLANK)                     # true missing values (pandas 3) are blank too
     bad = ~blank & ~s.str.fullmatch(_TS_RE)
     if bad.any():
         raise err(f"{col}: timestamps must be ISO 8601 with a UTC offset, got {sorted(set(s[bad]))[:3]}")
@@ -281,8 +281,9 @@ def _timestamps(s: pd.Series, col: str, err=CAEvidenceError) -> pd.Series:
 
 def _num(s: pd.Series, col: str) -> pd.Series:
     s = s.astype(str).str.strip()
-    out = pd.to_numeric(s.where(~s.isin(_BLANK), None), errors="coerce")
-    if (out.isna() & ~s.isin(_BLANK)).any():
+    blank = s.isna() | s.isin(_BLANK)
+    out = pd.to_numeric(s.where(~blank, None), errors="coerce")
+    if (out.isna() & ~blank).any():
         raise CAEvidenceError(f"{col}: non-numeric values")
     return out.astype(float)
 
@@ -348,7 +349,7 @@ def validate_ca_evidence(raw) -> ValidatedEvidence:
     e = raw.copy()
     for c in ("document_id", "action_id", "supersedes_document_id", "symbol", "action_type", "published_basis",
               "available_at_basis", "source_ref", "evidence_status", "notes"):
-        e[c] = e[c].fillna("").astype(str).str.strip()
+        e[c] = e[c].astype(object).fillna("").astype(str).str.strip()
     if (e.document_id == "").any() or (e.action_id == "").any():
         raise CAEvidenceError("document_id and action_id are required")
     if e.duplicated(["document_id", "action_id"]).any():
@@ -440,7 +441,12 @@ def validate_rights_rules(raw) -> RightsRules:
     """Dated, venue-specific rights-issue reference rules (E2). threshold_basis must be 'witness_base' (the threshold
     is the reference basis B of the ex-date). For a subscription price below / at / above the threshold, each rule
     states 'adjust_terp' or 'no_adjustment'. NO RULE IS COMMITTED IN THIS REPOSITORY; without an applicable rule every
-    rights issue is NOT_IDENTIFIED."""
+    rights issue is NOT_IDENTIFIED.
+
+    Expiry has its own provenance: end_known_date / end_known_basis date the publication of the END itself. As of a
+    session, an effective_end is honoured only from the first session after end_known_date (date-only rule); an
+    effective_end WITHOUT end_known_date is retrospectively learned metadata: honoured only in the final view, never in
+    as-of decisions (the rule continues as known; a differing, visible successor then gives RIGHTS_RULE_CONFLICT)."""
     if raw is None:
         raw = pd.DataFrame(columns=RIGHTS_RULE_COLUMNS)
     if isinstance(raw, RightsRules):
@@ -449,9 +455,9 @@ def validate_rights_rules(raw) -> RightsRules:
         raise CAEvidenceError(f"rights rules must have columns {RIGHTS_RULE_COLUMNS}")
     raw = raw.copy().reset_index(drop=True)
     r = raw.copy()
-    for c in ("rule_id", "venue", "public_date_basis", "threshold_basis", "below_threshold", "at_threshold",
+    for c in ("rule_id", "venue", "public_date_basis", "end_known_basis", "threshold_basis", "below_threshold", "at_threshold",
               "above_threshold", "source_ref", "evidence_status", "notes"):
-        r[c] = r[c].fillna("").astype(str).str.strip()
+        r[c] = r[c].astype(object).fillna("").astype(str).str.strip()
     if (r.rule_id == "").any() or r.rule_id.duplicated().any():
         raise CAEvidenceError("rule_id must be present and unique")
     if not r.venue.isin(VENUES).all():
@@ -463,12 +469,16 @@ def validate_rights_rules(raw) -> RightsRules:
             raise CAEvidenceError(f"rights rules: {c} must be one of {RIGHTS_OUTCOMES}")
     if not r.evidence_status.isin(list(EVIDENCE_RANK)).all() or (r.source_ref == "").any():
         raise CAEvidenceError("rights rules: evidence_status and source_ref are required")
-    for c in ("effective_start", "effective_end", "public_date"):
+    for c in ("effective_start", "effective_end", "public_date", "end_known_date"):
         r[c] = _dates(r[c], c)
     if r.effective_start.isna().any() or r.public_date.isna().any() or (r.public_date_basis == "").any():
         raise CAEvidenceError("rights rules: effective_start, public_date and public_date_basis are required")
     if (r.effective_end.notna() & (r.effective_end < r.effective_start)).any():
         raise CAEvidenceError("rights rules: effective_end before effective_start")
+    if (r.end_known_date.notna() & (r.effective_end.isna() | (r.end_known_basis == ""))).any():
+        raise CAEvidenceError("rights rules: end_known_date needs an effective_end and an end_known_basis")
+    if (r.end_known_date.notna() & (r.end_known_date < r.public_date)).any():
+        raise CAEvidenceError("rights rules: end_known_date cannot precede the rule's public_date")
     r["evidence_rank"] = r.evidence_status.map(EVIDENCE_RANK).astype(int)
     return RightsRules(raw=raw, table=r)
 
@@ -715,10 +725,15 @@ def _rights_outcome(rules: pd.DataFrame, venue, date, k, rank: int, p: float, B:
     """(outcome or None, reason)."""
     if rules.empty:
         return None, "RIGHTS_RULE_UNAVAILABLE"
-    r = rules[(rules.venue == venue) & (rules.effective_start <= date) &
-              (rules.effective_end.isna() | (rules.effective_end >= date)) & (rules.evidence_rank >= rank)]
-    if not final:
+    r = rules[(rules.venue == venue) & (rules.effective_start <= date) & (rules.evidence_rank >= rank)]
+    past_end = r.effective_end.notna() & (r.effective_end < date)
+    if final:
+        r = r[~past_end]                                         # retrospective view: every recorded end
+    else:
         r = r[r.avail.notna() & (r.avail.to_numpy(dtype="datetime64[ns]") <= k)]
+        past_end = past_end.loc[r.index]
+        end_known = r.end_avail.notna() & (r.end_avail.to_numpy(dtype="datetime64[ns]") <= k)
+        r = r[~(past_end & end_known)]                           # an end counts only once its own publication is known
     if r.empty:
         return None, "RIGHTS_RULE_UNAVAILABLE"
     pos = "at_threshold" if abs(p - B) <= 1e-9 * max(1.0, abs(B)) else ("below_threshold" if p < B else "above_threshold")
@@ -908,10 +923,11 @@ def _load(rows, evidence, rights_rules, sessions, params, input_vintage, horizon
     sess = _session_array(sessions)
     ev = _attach(d, _evidence_table(evidence), sess, params)
     rules = _rules_table(rights_rules)
-    rules = rules.assign(avail=_first_session_available(sess, params, pd.Series(pd.NaT, index=rules.index,
-                                                                                dtype=f"datetime64[ns, {TZ}]"),
-                                                        rules.public_date) if len(rules) else
-                         np.array([], dtype="datetime64[ns]"))
+    no_ts = pd.Series(pd.NaT, index=rules.index, dtype=f"datetime64[ns, {TZ}]")
+    empty = np.array([], dtype="datetime64[ns]")
+    rules = rules.assign(avail=_first_session_available(sess, params, no_ts, rules.public_date) if len(rules) else empty,
+                         end_avail=_first_session_available(sess, params, no_ts, rules.end_known_date) if len(rules)
+                         else empty)
     return d, ev, rules, sess
 
 
@@ -1129,7 +1145,8 @@ def event_table_asof(rows: pd.DataFrame, evidence, cutoff, *, sessions, params: 
     rules = rules[rules.avail.notna() & (rules.avail.to_numpy(dtype="datetime64[ns]") <= cn)]
     dd = d.date.to_numpy(dtype="datetime64[ns]")
     qr, qa = [np.arange(len(d))], [dd]
-    rule_av = rules.avail.to_numpy(dtype="datetime64[ns]")
+    rule_av = np.r_[rules.avail.to_numpy(dtype="datetime64[ns]"), rules.end_avail.to_numpy(dtype="datetime64[ns]")]
+    rule_av = rule_av[~np.isnat(rule_av) & (rule_av <= cn)]
     for i in np.unique(ev.row[ev.row >= 0]) if len(ev) else []:
         acts = set(ev.action_id[ev.row == i])
         av = ev.avail[ev.action_id.isin(acts)].to_numpy(dtype="datetime64[ns]")

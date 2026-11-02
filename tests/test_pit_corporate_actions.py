@@ -893,6 +893,116 @@ def test_astra_e2_rule_visibility_venue_and_conflict():
         _rules(_rule(threshold_basis="par_value"))
 
 
+# ================================================================ GPT-6 (f78b5d4): rights-rule expiry provenance
+
+RX = pd.bdate_range("2014-12-01", "2015-03-31")            # synthetic calendar around GPT-6's example date
+RT = pd.Timestamp("2015-01-15")
+RX_END = {"open": {},
+          "end_unknown": dict(effective_end="2014-12-31"),                                   # undated retrospective end
+          "end_known_later": dict(effective_end="2014-12-31", end_known_date="2015-02-02",    # end published later
+                                  end_known_basis="synthetic"),
+          "end_known_after_window": dict(effective_end="2014-12-31", end_known_date="2015-03-20",
+                                         end_known_basis="synthetic")}
+
+
+def _rx_rows():
+    i = RX.get_loc(RT)
+    dates = RX[i - 2:i + 25]
+    close = [30.0, 30.0, 26.9] + [26.9] * 24
+    ref = [30.0, 30.0, 26.7] + [26.9] * 24
+    return pd.DataFrame({"symbol": "R", "date": dates, "venue": "HOSE", "close": close, "ref_price": ref,
+                         "volume_match": 1000, "ref_basis": "prev_close"})
+
+
+def _rx_ev():
+    return EVD([SC.ev_row("RI", "R", RT, "rights_issue", RX[RX.get_loc(RT) - 10], rights_ratio=0.2,
+                          rights_price_vnd=10000)])
+
+
+def _rx_rules(variant, *extra):
+    return _rules(_rule(**RX_END[variant]), *extra)
+
+
+def _rx(fn, variant, params=PS, **kw):
+    return fn(_rx_rows(), _rx_ev(), sessions=RX, params=params, input_vintage=IV, rights_rules=_rx_rules(variant), **kw)
+
+
+def test_gpt6_rights_rule_expiry_counterexample():
+    """GPT-6 (f78b5d4): table A = open-ended rule R1 (public 2014-01-02); table B = the same R1 with a later archival
+    effective_end 2014-12-31 and NO publication date for that end. At t = 2015-01-15 (B = 30, r = 0.2, p = 10, R = 26.7)
+    f78b5d4 returned CONFIRMED for A and NOT_IDENTIFIED for B. Now both are CONFIRMED: the undated end is retrospective."""
+    a = at(_rx(CA.classify_asof, "open"), RT)
+    b = at(_rx(CA.classify_asof, "end_unknown"), RT)
+    assert a.ca_state == CA.CONFIRMED and b.ca_state == CA.CONFIRMED and np.isclose(a.log_k, b.log_k)
+
+
+@pytest.mark.parametrize("params", [PS, PR], ids=["strict", "ref_implied"])
+@pytest.mark.parametrize("variant", ["end_unknown", "end_known_later", "end_known_after_window"])
+def test_gpt6_rights_rule_same_row_expiry_insertion_removal(variant, params):
+    """Inserting or removing a same-row effective_end whose publication is unknown, or known only after the decision,
+    never changes any decision-time output (full classify and series frames)."""
+    for fn in (CA.classify_asof, CA.build_pit_series):
+        assert_frame_equal(_rx(fn, "open", params), _rx(fn, variant, params))
+    for c in (RT, RX[RX.get_loc(RT) + 5]):                    # cutoff vintages before any end is known
+        rows = _rx_rows()[_rx_rows().date <= c]
+        kw = dict(sessions=RX, params=params, input_vintage=IV)
+        assert_frame_equal(CA.classify_cutoff_vintage(rows, _rx_ev(), c, rights_rules=_rx_rules("open"), **kw),
+                           CA.classify_cutoff_vintage(rows, _rx_ev(), c, rights_rules=_rx_rules(variant), **kw))
+
+
+def test_gpt6_rights_rule_known_end_applies_only_from_its_own_availability():
+    """end_known_date 2015-02-02 (date-only) is usable from the next session, 2015-02-03. Before: unchanged. From then:
+    the rule no longer applies to the 2015-01-15 event (revision), and the event table records exactly that vintage."""
+    kw = dict(sessions=RX, params=PS, input_vintage=IV, rights_rules=_rx_rules("end_known_later"))
+    rows = _rx_rows()
+    before = CA.classify_cutoff_vintage(rows[rows.date <= "2015-02-02"], _rx_ev(), "2015-02-02", **kw)
+    after = CA.classify_cutoff_vintage(rows[rows.date <= "2015-02-03"], _rx_ev(), "2015-02-03", **kw)
+    assert at(before, RT).ca_state == CA.CONFIRMED and at(after, RT).ca_state == CA.NOT_IDENTIFIED
+    assert "RIGHTS_RULE_UNAVAILABLE" in at(after, RT).ca_reasons
+    t = CA.event_table_asof(rows, _rx_ev(), "2015-02-10", **kw)
+    v = t[(t.event_date == RT) & (t.pit_status != "PENDING")]
+    assert list(v.ca_state) == [CA.CONFIRMED, CA.NOT_IDENTIFIED]
+    assert list(v.known_date) == list(pd.to_datetime([RT, "2015-02-03"]))
+    t_open = CA.event_table_asof(rows, _rx_ev(), "2015-02-10", sessions=RX, params=PS, input_vintage=IV,
+                                 rights_rules=_rx_rules("open"))
+    t_unknown = CA.event_table_asof(rows, _rx_ev(), "2015-02-10", sessions=RX, params=PS, input_vintage=IV,
+                                    rights_rules=_rx_rules("end_unknown"))
+    assert_frame_equal(t_open, t_unknown)                    # an undated end never creates a revision vintage
+
+
+def test_gpt6_rights_rule_undated_end_is_retrospective_only():
+    f = lambda v: at(CA.final_classification(_rx_rows(), _rx_ev(), sessions=RX, params=PS, input_vintage=IV,  # noqa: E731
+                                               rights_rules=_rx_rules(v)), RT)
+    assert f("open").final_ca_state == CA.CONFIRMED
+    assert f("end_unknown").final_ca_state == CA.NOT_IDENTIFIED              # archival view honours every end
+    assert at(_rx(CA.classify_asof, "end_unknown"), RT).ca_state == CA.CONFIRMED  # as-of view does not
+
+
+def test_gpt6_rights_rule_end_known_before_decision_is_honoured():
+    known = dict(effective_end="2014-12-31", end_known_date="2014-12-31", end_known_basis="synthetic")
+    r = at(CA.classify_asof(_rx_rows(), _rx_ev(), sessions=RX, params=PS, input_vintage=IV,
+                            rights_rules=_rules(_rule(**known))), RT)
+    assert r.ca_state == CA.NOT_IDENTIFIED and "RIGHTS_RULE_UNAVAILABLE" in r.ca_reasons
+
+
+def test_gpt6_rights_rule_undated_end_with_visible_successor_fails_closed():
+    """The old rule continues past an end of unknown publication; a visible successor with a different outcome makes
+    the applicable rules disagree -> RIGHTS_RULE_CONFLICT (never silently the old or the new rule)."""
+    succ = _rule(rule_id="R2", effective_start="2015-01-01", public_date="2014-12-15", below_threshold="no_adjustment")
+    r = at(CA.classify_asof(_rx_rows(), _rx_ev(), sessions=RX, params=PS, input_vintage=IV,
+                            rights_rules=_rx_rules("end_unknown", succ)), RT)
+    assert r.ca_state == CA.NOT_IDENTIFIED and "RIGHTS_RULE_CONFLICT" in r.ca_reasons
+
+
+@pytest.mark.parametrize("kw,err", [(dict(end_known_date="2015-01-05", end_known_basis="x"), "effective_end"),
+                                    (dict(effective_end="2014-12-31", end_known_date="2015-01-05"), "end_known_basis"),
+                                    (dict(effective_end="2014-12-31", end_known_date="2013-06-03", end_known_basis="x"),
+                                     "precede")])
+def test_gpt6_rights_rule_expiry_validation(kw, err):
+    with pytest.raises(CA.CAEvidenceError, match=err):
+        _rules(_rule(**kw))
+
+
 # ================================================================ ASTRA-E3: action vs document identity
 
 def _vnd_params(**kw):

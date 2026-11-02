@@ -122,12 +122,18 @@ The output's `knowledge_time` is the row date (session label), `feature_safe = T
 | Several groups (e.g. cash + stock), `other`, several rights actions, split combined with anything | **Not identified** → `CORPORATE_ACTION_FACTOR_NOT_IDENTIFIED` | No verified combined formula. The former "match either cash + stock order" behaviour is removed. |
 
 **Rights rules.**
-- Columns: `rule_id, venue, effective_start, effective_end, public_date, public_date_basis, threshold_basis ('witness_base' only), below_threshold, at_threshold, above_threshold, source_ref, evidence_status, notes`.
+- Columns: `rule_id, venue, effective_start, effective_end, public_date, public_date_basis, end_known_date, end_known_basis, threshold_basis ('witness_base' only), below_threshold, at_threshold, above_threshold, source_ref, evidence_status, notes`.
 - A rule applies at session t if all of the following hold:
   - the venue matches;
-  - `effective_start ≤ t ≤ effective_end`;
-  - it is available by t's decision instant;
-  - its evidence is ≥ `min_evidence`.
+  - `effective_start ≤ t`;
+  - it is available by t's decision instant (first session after `public_date`);
+  - its evidence is ≥ `min_evidence`;
+  - its **end** is not known to have passed (below).
+- **Expiry provenance** (GPT-6 review of f78b5d4). The end of a rule has its own publication evidence, `end_known_date` plus `end_known_basis`:
+  - **As of session k,** an `effective_end < t` removes the rule only if the end was available by k, i.e. from the first session after `end_known_date` (date-only rule).
+  - **No `end_known_date`:** the end is retrospectively learned metadata. It is **never** used in as-of decisions; the rule continues as known. It is honoured only in `final_classification`. Inserting or removing such an end, or an end published after the decision, cannot change any decision-time output, cutoff vintage before its availability, or event table. This is tested with paired tables under both policies.
+  - **A continuing rule plus a visible successor** with a different outcome gives `RIGHTS_RULE_CONFLICT` (fail closed).
+  - **Validation.** `end_known_date` requires `effective_end` and `end_known_basis`, and cannot precede `public_date`.
 - Disagreeing applicable rules give `RIGHTS_RULE_CONFLICT`, which is UNKNOWN.
 - A rights issue never identifies split-adjusted or gross-entitlement returns: holder decisions are not modelled.
 
@@ -277,7 +283,7 @@ Counterexamples were reproduced on `09ea70a` before editing (scratchpad script `
 | F4 | A later document created event-table membership dated before it (decision vintage of an ordinary row) | Vintage-local membership; pending vintages; `valid_until` capped at the cutoff | `test_astra_f4_*` (specific case; all cutoff pairs × 2 policies) | Projection invariance assumes the same rows ≤ t and calendar ≤ t in both tables |
 | F5 | A date-only document published on the ex-date confirmed the event at that session | Asia/Ho_Chi_Minh decision clock; timestamps with offset; date-only → next session | `test_astra_f5_*` (8 timestamp cases, explicit clock, validation, perturbation after the cutoff instant) | C9 not researched; one clock per call |
 | E1 | Cash + stock matched `B/(1+s) − D` and was `CONFIRMED` | Combined groups → `NOT_IDENTIFIED`; units defined per pre-event share | `test_astra_e1_*` | Combined events stay UNKNOWN until a verified formula exists |
-| E2 | Rights TERP applied above the reference without any rule (log_k > 0) | Rights gated on dated venue rules (below / at / above); no rule → UNKNOWN | `test_astra_e2_*` | No real rule committed; rule content would need primary sources |
+| E2 | Rights TERP applied above the reference without any rule (log_k > 0); later (GPT-6, f78b5d4) an undated same-row `effective_end` on a public rule changed earlier as-of results | Rights gated on dated venue rules (below / at / above); no rule → UNKNOWN; rule ends need their own `end_known_date` (as-of), undated ends are retrospective-only | `test_astra_e2_*`, `test_gpt6_rights_rule_*` | No real rule committed; rule content and end publication dates would need primary sources |
 | E3 | Two distinct D = 30 entitlements collapsed into one (−2% instead of +1%) | `document_id` / `action_id`, supersession, ambiguity check | `test_astra_e3_*` | Action identity depends on the evidence provider |
 | E4 | Chained `log((mC+D)/C)` labelled "total shareholder return" (+10% vs +9% cash retained) | Renamed to a single-period gross entitlement; hypothetical index and account separated | `test_astra_e4_*` | No executable P&L (payment, tax, delivery) |
 | E5 | Ordinary rows released `D = 0`, `m = 1` as if verified | Absence policy (C8); `entitlement_basis` / `entitlement_verified`; small undetected dividends labelled | `test_astra_e5_*` | No census to verify absence |
