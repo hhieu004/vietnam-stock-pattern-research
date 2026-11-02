@@ -442,7 +442,24 @@ Label span=2: ret_span_sessions=2.0 basis=chained_links_hypothetical_reinvested_
 **Rerun:** **595 passed, 4 skipped** (377 earlier + 218). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
 
 **Mutation harness**, now committed for reproducibility: `scripts/pr4_mutation/mutants.py` (54 mutant specifications: the 42 earlier ones and 12 new) and `run_mutants.sh`.
-_Targeted results (12 new mutants) are recorded in the follow-up commit and in `scripts/pr4_mutation/RESULTS.md`._
+| Mutant | Failing tests (of 218) |
+|---|---|
+| B1a_labels_not_validated_7e19b9d | 21 |
+| B1b_time_of_day_allowed | 17 |
+| B1c_timezone_allowed | 4 |
+| B2a_account_no_completeness_check | 2 |
+| B2b_account_no_provenance_check | 1 |
+| B3_cycle_check_first_row_only_7e19b9d | 1 |
+| B4a_infinite_terms_accepted | 5 |
+| B4b_implied_reference_unchecked | 1 |
+| B4c_nonfinite_entitlement_released | 1 |
+| H1a_rewrite_allowed | 1 |
+| H1b_removal_allowed | 1 |
+| L1_constant_single_period_label_7e19b9d | 3 |
+
+**All 12 new targeted mutants were caught** on source `7639731` (tests: `tests/test_pit_corporate_actions.py`, 218 tests). Caught by exactly one test (6): B2b, B3, B4b, B4c, H1a, H1b.
+
+**Not rerun at this SHA:** the 42 earlier mutants (F1a–F5b, E1–E5b, M1–M10, R1–R3c, RX1–RX5). All 42 still apply to this source; their last results (42/42 caught) are for 4e856c3/7e19b9d, whose PIT-relevant logic is unchanged except where B1–B4 added guards.
 
 ## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
 
