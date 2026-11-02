@@ -260,7 +260,47 @@ C1–C9, E1 and the rights rules remain unapproved.
 **Test.** `test_gpt6_same_day_knowledge_time_is_a_date_label_not_truncated` has 9 label cases × 2 input-vintage modes, at `classify_asof` and `build_pit_series`. It asserts the specific rejection reason.
 
 **Mutation campaign rerun on the final code:** 37 mutants (the earlier 35 plus F3c, the 325b336 truncate-and-compare behaviour, and F3d, the timezone check removed).
-_Results are recorded in the follow-up commit after the run completes._
+| Mutant | Failing tests (of 167) |
+|---|---|
+| F1a flags OR-aggregated before excluding REF_UNINFORMATIVE (09ea70a) | 4 |
+| F1b split / gross entitlement computed without link | 1 |
+| F2a classified-predecessor check removed | 1 |
+| F2b adjacency not recomputed (stale contiguous trusted) | 2 |
+| F2c predecessor close not verified | 1 |
+| F3a upstream feature_safe / pit_status / knowledge_time ignored | 15 |
+| F3b row_available_at after the decision instant accepted | 1 |
+| F3c knowledge_time truncated to the date (325b336 behaviour) | 4 |
+| F3d timezone-aware knowledge_time check removed | 2 |
+| F4a membership if event-like in any vintage (09ea70a) | 3 |
+| F4b pending reasons use the calendar beyond the cutoff | 5 |
+| F5a date-only evidence usable on its publication day | 7 |
+| F5b decision instant ignored (end of day) | 8 |
+| E1 cash+stock alternative formula accepted | 1 |
+| E2 rights TERP without a rule | 5 |
+| E3a ambiguous multiplicity not checked | 1 |
+| E3b supersession ignored | 2 |
+| E3c same-type actions collapsed | 2 |
+| E4 account reinvests cash (index labelled as account) | 1 |
+| E5a absence policy ignored (always assumed) | 2 |
+| E5b assumed absence reported as verified | 2 |
+| M1 future-fitted factor (next close) | 21 |
+| M2 backward accumulation | 34 |
+| M3 post-event median | 23 |
+| M4 evidence visible from ex-date (backdating) | 39 |
+| M5 unknown factor filled with 0 | 2 |
+| M6 every discontinuity treated as a corporate action | 16 |
+| M7 adjusted_close rejection disabled | 1 |
+| M8 factor double-counted on the next row | 4 |
+| M9 close used instead of the reference | 13 |
+| M10 session contiguity ignored at classification | 4 |
+| R1 evidence attached to the next observed row | 6 |
+| R2 supplied evidence_rank trusted | 1 |
+| R2b ValidatedEvidence.table trusted without re-validation | 8 |
+| R3 feature-path guard removed | 1 |
+| R3b reconstruct knowledge_time not checked | 1 |
+| R3c revision columns not prefixed | 1 |
+
+**All 37 mutants were caught.** Caught by exactly one targeted test (12): F1b, F2a, F2c, F3b, E1, E3a, E4, M7, R2, R3, R3b, R3c. These have no redundant second detector.
 
 **Rerun:** **544 passed, 4 skipped** (377 earlier + 167). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
 
