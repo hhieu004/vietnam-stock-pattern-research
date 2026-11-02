@@ -70,6 +70,71 @@ M1–M3 are caught by the prefix-invariance and future-perturbation tests, among
 ### Tests run
 `HOSE_DATA_DIR="" python -m pytest -q -rs -p no:cacheprovider tests/` → **466 passed, 4 skipped** (377 earlier + 89 new). Environment: Python 3.13.18, pandas 3.1.0, numpy 2.5.4, scipy 1.18.1.
 
+### PR 4 review corrections, round 1 (GPT-6 review of c666209)
+All three findings were reproduced on synthetic data before the fix.
+
+**1. A non-session ex-date was promoted on a later session (blocking).**
+- Old behaviour: `_map_evidence` attached evidence to the first row on or after `ex_date`. The GPT-6 Friday/Saturday/Monday case (Friday C = 100; Monday R = C = 50; a 2:1 split with ex-date Saturday) returned `CONFIRMED` on Monday with `log_k = log(1/2)`.
+- Fix: a document now attaches **only** to the row whose date equals `ex_date`. Otherwise it stays pending in the event table (`EVIDENCE_EX_DATE_NOT_OBSERVED`, factor UNKNOWN) with reason `EX_DATE_NOT_A_MARKET_SESSION`, `NO_SYMBOL_ROW_ON_EX_DATE` or `EX_DATE_AFTER_CUTOFF`. It is never redated.
+- Tests:
+  - Saturday and weekday-holiday ex-dates, under both policies and both reference cases (reference == close, informative reference); the final view; the event table;
+  - a missing symbol row on a market session;
+  - an ex-date correction published later, which revises Monday only from the correction's publication date;
+  - advance notice with the ex-date after the cutoff.
+
+**2. A supplied `evidence_rank` bypassed evidence validation (blocking).**
+- Old behaviour: any frame with an `evidence_rank` column was trusted. `UNVERIFIED` with a forged rank of 3 passed `min_evidence = PRIMARY_VERIFIED` and returned `CONFIRMED`.
+- Fix: `validate_ca_evidence` returns an immutable `ValidatedEvidence`, and every entry point re-validates from the raw columns, so ranks and dates are always recomputed. Extra or derived columns raise `CAEvidenceError`, and a tampered `.table` is ignored.
+- Tests:
+  - a forged rank, plus seven malformed-evidence cases, at all six entry points (`classify_asof`, `build_pit_series`, `event_table_asof`, `classify_cutoff_vintage`, `revision_series_at`, `final_classification`), both as raw frames and as tampered `ValidatedEvidence`;
+  - a tampered table is ignored;
+  - the object is frozen.
+
+**3. A cutoff vintage could pass as a feature-ready causal series (integration safety).**
+- Old behaviour: `build_pit_series(asof=c)` returned revised historical returns in the feature schema.
+- Fix: the APIs are separated.
+  - `classify_asof` / `build_pit_series` are **decision-time only** and have no `asof` argument. Their output carries `knowledge_time = date` and `feature_safe = True`.
+  - `classify_cutoff_vintage` (`feature_safe = False`) and `revision_series_at` (all derived columns prefixed `rev_`) hold the revisions.
+  - `reconstruct_series` raises `RevisionNotFeatureSafe` unless every row is `decision_time`, `feature_safe` and has `knowledge_time == date`. `rev_` columns are rejected like `final_` and `retro_`.
+- Test: the GPT-6 scenario (event on day 10, evidence published day 20). The feature value for day 10 is UNKNOWN and unaffected by the evidence. The vintage, a relabelled vintage, a shifted `knowledge_time` and a missing `pit_status` are all refused. The revision exists only in `rev_` columns, which cannot be fed back.
+
+**Updated tests:**
+- three tests now call `classify_cutoff_vintage` instead of `classify_asof(asof=…)`;
+- the gap test now asserts pending, unattached evidence;
+- the parameter test now checks that `asof` is not accepted on the feature path.
+
+**Mutation check** (manual, scratch copy with the full source tree; failing tests out of 105). Every mutant was caught.
+
+New mutants:
+
+| Mutant | Failing tests |
+|---|---|
+| R1 attach to the next observed row (old behaviour) | 7 |
+| R2 trust a supplied `evidence_rank` | 1 |
+| R2b trust `ValidatedEvidence.table` without re-validation | 8 |
+| R3 feature-path guard removed | 1 |
+| R3b `knowledge_time` not checked | 1 |
+| R3c revision columns not prefixed | 1 |
+
+Original mutants, rerun:
+
+| Mutant | Failing tests |
+|---|---|
+| M1 | 21 |
+| M2 | 34 |
+| M3 | 23 |
+| M4 | 25 |
+| M5 | 6 |
+| M6 | 11 |
+| M7 | 1 |
+| M8 | 3 |
+| M9 | 7 |
+| M10 | 4 |
+
+**Rerun:** **482 passed, 4 skipped** (377 + 105).
+
+C1–C7 and E1 remain unapproved.
+
 ## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
 
 Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:

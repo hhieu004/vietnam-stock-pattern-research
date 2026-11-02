@@ -10,7 +10,7 @@ Module: `hoseqa/pit_corporate_actions.py`. Tests: `tests/test_pit_corporate_acti
 
 | Excluded input | Why | Enforcement |
 |---|---|---|
-| CafeF `adjusted_close` and anything derived from it: `adj_*`, `log_ratio_cafef`, `ratio_dlr*`, `ratio_z`, `ratio_step`, `log_factor`, `factor_step`, `event_class`, any column containing "adjusted" | Backward-adjusted to a 2026 download. Every pre-2024 value encodes 2024–2026 corporate actions (audit item 9). | `CafefAdjustmentRejected` raised by `classify_asof`, `final_classification`, `reconstruct_series`, `event_table_asof` and `validate_ca_evidence`. Evidence whose `source_ref` mentions `adjusted_close` is also rejected. A static AST test checks that the module never reads such a column. |
+| CafeF `adjusted_close` and anything derived from it: `adj_*`, `log_ratio_cafef`, `ratio_dlr*`, `ratio_z`, `ratio_step`, `log_factor`, `factor_step`, `event_class`, any column containing "adjusted" | Backward-adjusted to a 2026 download. Every pre-2024 value encodes 2024–2026 corporate actions (audit item 9). | `CafefAdjustmentRejected` raised by `classify_asof`, `classify_cutoff_vintage`, `revision_series_at`, `final_classification`, `reconstruct_series`, `event_table_asof` and `validate_ca_evidence`. Evidence whose `source_ref` mentions `adjusted_close` is also rejected. A static AST test checks that the module never reads such a column. |
 | Global ratio steps, post-event interval medians, whole-sample tolerances | Look-ahead (audit items 11, 12, 14) | Not implemented. Tolerance is an explicit parameter. Mutation tests M1–M3 show these would be caught. |
 | `outputs/adj_events.csv`, any file | Hidden global input (audit item 3) | No I/O in the module (static test). Inputs are DataFrames. |
 | `final_*` / `retro_*` columns | Retrospective knowledge | Rejected by the as-of entry points. |
@@ -81,7 +81,13 @@ UNKNOWN is NaN. No factor is ever filled with `0` (log) or `1.0` (ratio). `share
 - `published_date` is the publication date of **this** document, and needs a `published_basis`. It is the event's `known_date` source. Using the ex-date instead would backdate; mutation M4 shows this is caught.
 - `evidence_status` uses the PR 3 evidence ranks; `min_evidence` is required (E1 open).
 - Duplicates (same group, same terms, several sources) are merged. Contradictions fail closed.
-- Evidence whose ex-date has no row is attached to the next observed row (`EVIDENCE_EX_DATE_NOT_A_SESSION`). That row normally follows a gap, so it stays UNKNOWN.
+- **Attachment is exact.** A document attaches only to the row of its symbol whose date **equals** `ex_date`. It is **never redated** to another session (round-1 fix). Otherwise it stays **pending**: in the event table, state `EVIDENCE_EX_DATE_NOT_OBSERVED`, factor UNKNOWN. The reason is one of:
+  - `EX_DATE_NOT_A_MARKET_SESSION`: weekend or holiday;
+  - `NO_SYMBOL_ROW_ON_EX_DATE`: a session without a row for the symbol;
+  - `EX_DATE_AFTER_CUTOFF`: advance notice.
+
+  The next observed row is classified without the document. A corrected document naming the right session revises the event only from the correction's own publication date.
+- **Validation cannot be bypassed.** `validate_ca_evidence` returns an immutable `ValidatedEvidence`. Every entry point re-validates from the raw columns, so `evidence_rank` and the parsed dates are always recomputed. A frame with extra or derived columns (for example a supplied `evidence_rank`) is rejected with `CAEvidenceError`. Tampering with `ValidatedEvidence.table` has no effect.
 
 **Implied (theoretical) reference** used for the consistency check, with base `B`, cash `D`, stock ratio `s`, split ratio `m`, rights `r` at price `p`:
 
@@ -157,11 +163,12 @@ level_continuity_t = C_t · exp( − Σ_{i ∈ segment, s < i ≤ t} log_k_i )
 
 | Function | Knowledge used | Use |
 |---|---|---|
-| `classify_asof(asof=None)` | Each row at its own decision time: rows ≤ t, evidence published ≤ t | The causal series for features |
-| `classify_asof(asof=c)` | Rows ≤ c (later rows raise), evidence published ≤ c | Cutoff vintage |
-| `build_pit_series` | `classify_asof` + `reconstruct_series` | Returns and levels |
-| `event_table_asof(rows, evidence, c)` | Rows ≤ c, evidence published ≤ c | **Interface for the later integration PR.** Bitemporal: one row per (event, vintage), with `known_date` and `valid_until`; `pit_status` is `AS_OF_EVENT_DATE` or `REVISED_BY_LATER_EVIDENCE`; pending evidence is reported as `EVIDENCE_EX_DATE_NOT_OBSERVED`. A feature at time t may use a vintage only if `known_date ≤ t`. |
-| `final_classification` | All evidence, including undated documents | **Retrospective diagnostic.** `final_*` columns and `final_known_date` (NaT if a used document's date is unknown). Rejected by every as-of entry point. |
+| `classify_asof` | Each row at its own decision time: rows ≤ t, evidence published ≤ t; `knowledge_time = date` | **The causal series. The only feature-safe classification** (`feature_safe = True`). No `asof` argument. |
+| `build_pit_series` / `reconstruct_series` | Decision-time only | **Feature path.** `reconstruct_series` raises `RevisionNotFeatureSafe` unless every row has `pit_status = decision_time`, `feature_safe = True` and `knowledge_time == date`. `build_pit_series` has no `asof` argument. |
+| `classify_cutoff_vintage(rows, evidence, c)` | Rows ≤ c (later rows raise), evidence published ≤ c | Revision: earlier rows may reflect later knowledge. `feature_safe = False`; refused by the feature path. |
+| `revision_series_at(rows, evidence, c)` | As the cutoff vintage | Revision-only returns and levels. Every derived column is prefixed `rev_` (including `rev_knowledge_time` and `rev_feature_safe = False`), and `rev_` columns are rejected by the feature path. Usable only by a computation performed at time ≥ c, never as the historical value of an earlier row. |
+| `event_table_asof(rows, evidence, c)` | Rows ≤ c, evidence published ≤ c | **Interface for the later integration PR.** Bitemporal: one row per (event, vintage), with `known_date` and `valid_until`; `pit_status` is `AS_OF_EVENT_DATE` or `REVISED_BY_LATER_EVIDENCE`; pending evidence is reported as `EVIDENCE_EX_DATE_NOT_OBSERVED` with its pending reason. A feature at time t may use a vintage only if `known_date ≤ t`. |
+| `final_classification` | All evidence, including undated documents | **Retrospective diagnostic.** `final_*` columns and `final_known_date` (NaT if a used document's date is unknown). Rejected by every decision-time entry point. |
 
 Not wired: `hosefeat/obs.py` still reads the global file (legacy, unchanged). Passing `event_table_asof` output to a new `build_obs(..., adj_events=...)` is reserved for the integration PR.
 

@@ -58,12 +58,27 @@ LEVELS (forward-cumulative, anchored)
   log_k is UNKNOWN (incl. the first row). A factor at t changes levels only on or after t; levels are comparable only
   within a segment (level_segment).
 
-AS-OF vs FINAL
-  classify_asof(asof=None): every row classified with evidence visible at its own decision time (the causal series).
-  classify_asof(asof=c):    cutoff vintage; rows dated after c are rejected.
-  event_table_asof(c):      per-cutoff bitemporal event table (vintages with known_date <= c) for later integration.
-  final_classification():   all evidence regardless of publication; final_* columns with final_known_date. It is a
-                            retrospective diagnostic and is rejected by reconstruct_series (must never feed features).
+EVIDENCE ATTACHMENT
+  A document attaches to a row only if the row's date EQUALS its ex_date (same symbol). An ex_date that is not a market
+  session (weekend, holiday), or a session without a row for the symbol, is never moved to another session: the
+  document stays PENDING (event table, state EVIDENCE_EX_DATE_NOT_OBSERVED, with the reason) and the next observed
+  row is classified without it (factor UNKNOWN unless its own reference witness establishes no discontinuity).
+
+EVIDENCE VALIDATION
+  validate_ca_evidence returns an immutable ValidatedEvidence. Every entry point re-validates from the raw evidence
+  columns (CA_EVIDENCE_COLUMNS exactly): evidence_rank and parsed dates are always recomputed; a frame carrying derived
+  or extra columns (e.g. a supplied evidence_rank) is rejected.
+
+AS-OF, VINTAGES AND FINAL VIEW (separate APIs)
+  classify_asof / build_pit_series / reconstruct_series: DECISION-TIME ONLY (each row with evidence visible at its own
+      decision time). The only feature-ready outputs (feature_safe = True). reconstruct_series fails closed on anything
+      else (RevisionNotFeatureSafe).
+  classify_cutoff_vintage(c): earlier rows re-classified with evidence published <= c (feature_safe = False).
+  revision_series_at(c):      returns/levels under that vintage, every value column prefixed rev_ (knowledge_time = c);
+                              usable only by a computation performed at time >= c, never as the value of an earlier row.
+  event_table_asof(c):        per-cutoff bitemporal event table (vintages with known_date <= c) for later integration.
+  final_classification():     all evidence regardless of publication; final_* columns with final_known_date.
+  final_ / retro_ / rev_ columns are rejected by every decision-time entry point.
 """
 from __future__ import annotations
 
@@ -85,7 +100,7 @@ FORBIDDEN_COLUMNS = frozenset({"adjusted_close", "prev_adjusted_close", "log_rat
                                "ratio_z", "ratio_step", "log_factor", "cafef_residual", "cafef_residual_dev",
                                "implied_factor_k", "factor_step", "event_class", "adj_open", "adj_high", "adj_low",
                                "adj_close"})
-RETROSPECTIVE_PREFIXES = ("final_", "retro_")
+RETROSPECTIVE_PREFIXES = ("final_", "retro_", "rev_")
 
 CA_EVIDENCE_COLUMNS = ["evidence_id", "symbol", "ex_date", "action_type", "cash_vnd_per_share", "stock_ratio",
                        "split_ratio", "rights_ratio", "rights_price_vnd", "published_date", "published_basis",
@@ -129,7 +144,9 @@ REASONS = {
     "REF_UNINFORMATIVE": "traded row with reference == close but != base (change_text '0'): reference not observed",
     "CLOSE_BEYOND_REF_LIMIT": "close outside the plausible band around the reference: reference or close erroneous",
     "REF_UNINFORMATIVE_RESOLVED_BY_EVIDENCE": "reference == close, but visible evidence implies exactly that reference",
-    "EVIDENCE_EX_DATE_NOT_A_SESSION": "evidence ex_date has no row; attached to the next observed row",
+    "EX_DATE_NOT_A_MARKET_SESSION": "pending evidence: ex_date is not in the market-session calendar (never redated)",
+    "NO_SYMBOL_ROW_ON_EX_DATE": "pending evidence: ex_date is a market session without a row for the symbol",
+    "EX_DATE_AFTER_CUTOFF": "pending evidence: ex_date is after the cutoff (published in advance)",
     "EVIDENCE_PUBLICATION_UNKNOWN": "final view used evidence without an established publication date",
     "POSITIVE_GAP_UNEXPLAINED": "reference above base without evidence: not accepted as a continuity factor",
     "POLICY_UNKNOWN": "unexplained_gap_policy='unknown': discontinuity factor left UNKNOWN",
@@ -147,6 +164,21 @@ class CafefAdjustmentRejected(ValueError):
 
 class CAEvidenceError(ValueError):
     pass
+
+
+class RevisionNotFeatureSafe(ValueError):
+    """A cutoff vintage / revision (later knowledge applied to earlier rows) was offered to the feature path."""
+
+
+@dataclass(frozen=True, eq=False)
+class ValidatedEvidence:
+    """Result of validate_ca_evidence. Entry points re-validate `raw` (never trust `table`), so neither a mutated table
+    nor a hand-made frame with an evidence_rank column can bypass validation."""
+    raw: pd.DataFrame
+    table: pd.DataFrame
+
+    def __len__(self):
+        return len(self.table)
 
 
 @dataclass(frozen=True)
@@ -200,16 +232,22 @@ def _num(s: pd.Series, col: str) -> pd.Series:
     return out.astype(float)
 
 
-def validate_ca_evidence(raw: pd.DataFrame | None) -> pd.DataFrame:
+def validate_ca_evidence(raw) -> ValidatedEvidence:
     """Validate dated corporate-action evidence. Terms are per PRE-event share; cash and rights price in VND;
     stock_ratio = new shares per old share (stock dividend / bonus issue); split_ratio = post-event shares per pre-event
     share (> 1 split, < 1 reverse split); rights_ratio = rights shares per old share. published_date is the publication
     date of THIS document (blank = unknown: never visible as of any date)."""
     if raw is None:
         raw = pd.DataFrame(columns=CA_EVIDENCE_COLUMNS)
+    if isinstance(raw, ValidatedEvidence):
+        raw = raw.raw
+    if not isinstance(raw, pd.DataFrame):
+        raise TypeError("evidence must be a DataFrame with CA_EVIDENCE_COLUMNS or a ValidatedEvidence")
     reject_cafef_adjustment(raw, "evidence")
     if list(raw.columns) != CA_EVIDENCE_COLUMNS:
-        raise CAEvidenceError(f"evidence columns {list(raw.columns)} != {CA_EVIDENCE_COLUMNS}")
+        raise CAEvidenceError(f"evidence columns {list(raw.columns)} != {CA_EVIDENCE_COLUMNS} (derived columns such as "
+                              "evidence_rank are recomputed from evidence_status, never accepted)")
+    raw = raw.copy()
     e = raw.copy()
     for c in ("evidence_id", "symbol", "action_type", "published_basis", "source_ref", "evidence_status", "notes"):
         e[c] = e[c].fillna("").astype(str).str.strip()
@@ -252,10 +290,17 @@ def validate_ca_evidence(raw: pd.DataFrame | None) -> pd.DataFrame:
     if (pos("split_ratio", "stock_split") <= 1).any() or not pos("split_ratio", "reverse_split").between(0, 1, "neither").all():
         raise CAEvidenceError("split_ratio must be > 1 for stock_split and in (0, 1) for reverse_split")
     e["evidence_rank"] = e.evidence_status.map(EVIDENCE_RANK).astype(int)
-    return e.reset_index(drop=True)
+    return ValidatedEvidence(raw=raw.reset_index(drop=True), table=e.reset_index(drop=True))
 
 
 # ------------------------------------------------------------------------------------------------ row preparation
+
+def _session_array(sessions) -> np.ndarray:
+    sess = np.sort(pd.to_datetime(pd.Series(sessions)).unique()).astype("datetime64[ns]")
+    if len(sess) == 0:
+        raise ValueError("sessions: an explicit market session calendar is required")
+    return sess
+
 
 def _prepare(rows: pd.DataFrame, sessions, params: CAParams) -> pd.DataFrame:
     reject_cafef_adjustment(rows)
@@ -278,9 +323,7 @@ def _prepare(rows: pd.DataFrame, sessions, params: CAParams) -> pd.DataFrame:
         raise ValueError(f"reset_context must be one of {RESET_CONTEXTS}")
     for c in ("close", "ref_price", "volume_match", "avg_price", "ref_limit_frac"):
         d[c] = pd.to_numeric(d[c], errors="coerce").astype(float)
-    sess = np.sort(pd.to_datetime(pd.Series(sessions)).unique())
-    if len(sess) == 0:
-        raise ValueError("sessions: an explicit market session calendar is required")
+    sess = _session_array(sessions)
     dv = d.date.to_numpy(dtype="datetime64[ns]")
     pos = np.searchsorted(sess, dv)
     found = (pos < len(sess)) & (sess[np.minimum(pos, len(sess) - 1)] == dv)
@@ -343,24 +386,23 @@ def _prepare(rows: pd.DataFrame, sessions, params: CAParams) -> pd.DataFrame:
     return d
 
 
-def _map_evidence(d: pd.DataFrame, ev: pd.DataFrame) -> pd.DataFrame:
-    """Attach each evidence row to the first observed row of its symbol dated >= ex_date (row index; -1 if none).
-    The mapping of an evidence row to row i depends only on rows <= i."""
+def _map_evidence(d: pd.DataFrame, ev: pd.DataFrame, sess: np.ndarray, horizon=None) -> pd.DataFrame:
+    """Attach each evidence row to the row of its symbol whose date EQUALS ex_date (row index; -1 = pending). Pending
+    evidence is never moved to another session; pending_reason says why (relative to the observation horizon)."""
     ev = ev.copy()
     ev["row"] = -1
-    ev["exdate_not_session"] = False
+    ev["pending_reason"] = ""
     if ev.empty:
         return ev
-    grp = {s: g for s, g in d.groupby("symbol", sort=False)}
-    for k, e in ev.iterrows():
-        g = grp.get(e.symbol)
-        if g is None:
-            continue
-        dates = g.date.to_numpy(dtype="datetime64[ns]")
-        p = np.searchsorted(dates, np.datetime64(e.ex_date, "ns"))
-        if p < len(g):
-            ev.at[k, "row"] = int(g.index[p])
-            ev.at[k, "exdate_not_session"] = bool(dates[p] != np.datetime64(e.ex_date, "ns"))
+    key = pd.Series(d.index.to_numpy(), index=pd.MultiIndex.from_arrays([d.symbol.to_numpy(), d.date.to_numpy()]))
+    hit = key.reindex(pd.MultiIndex.from_arrays([ev.symbol.to_numpy(), ev.ex_date.to_numpy()]))
+    ev["row"] = hit.fillna(-1).to_numpy().astype(int)
+    hz = pd.Timestamp(horizon) if horizon is not None else (d.date.max() if len(d) else pd.Timestamp.min)
+    in_cal = np.isin(ev.ex_date.to_numpy(dtype="datetime64[ns]"), sess)
+    pend = ev.row.to_numpy() < 0
+    ev["pending_reason"] = np.where(~pend, "",
+                                    np.where(ev.ex_date > hz, "EX_DATE_AFTER_CUTOFF",
+                                             np.where(~in_cal, "EX_DATE_NOT_A_MARKET_SESSION", "NO_SYMBOL_ROW_ON_EX_DATE")))
     return ev
 
 
@@ -464,8 +506,6 @@ def _classify(d: pd.DataFrame, ev: pd.DataFrame, qrow: np.ndarray, qasof: np.nda
             cols["evidence_ids"][k], cols["evidence_types"][k] = c["ids"], c["types"]
             cols["evidence_sources"][k], cols["evidence_status"][k] = c["sources"], c["status"]
             ev_known[k] = c["known"] if pd.notna(c["known"]) else np.datetime64("NaT", "ns")
-            if bool(e.exdate_not_session.any()):
-                extra[k] = "EVIDENCE_EX_DATE_NOT_A_SESSION"
             if c["pub_unknown"]:
                 extra[k] = (extra[k] + "|" if extra[k] else "") + "EVIDENCE_PUBLICATION_UNKNOWN"
     policy_implied = params.unexplained_gap_policy == "reference_implied_continuity"
@@ -538,44 +578,54 @@ def _classify(d: pd.DataFrame, ev: pd.DataFrame, qrow: np.ndarray, qasof: np.nda
 _ROW_OUT = ["symbol", "date", "venue", "close", "ref_price", "volume_match", "base_price", "traded", "contiguous", "si"]
 
 
-def classify_asof(rows: pd.DataFrame, evidence: pd.DataFrame | None, *, sessions, params: CAParams,
-                  asof=None) -> pd.DataFrame:
-    """As-of corporate-action classification per row. asof=None: each row at its own decision time (the causal
-    series). asof=c: cutoff vintage (rows dated after c raise). Evidence must come from validate_ca_evidence."""
+def _evidence_table(evidence) -> pd.DataFrame:
+    """Always re-validate from raw columns (ranks recomputed); see ValidatedEvidence."""
+    return validate_ca_evidence(evidence).table
+
+
+def _check_params(params):
     if not isinstance(params, CAParams):
         raise TypeError("params must be a CAParams (no defaults)")
-    d = _prepare(rows, sessions, params)
-    ev = _map_evidence(d, _validated(evidence))
-    if asof is None:
-        qasof = d.date.to_numpy(dtype="datetime64[ns]")
-        status = "decision_time"
-    else:
-        c = pd.Timestamp(asof)
-        if (d.date > c).any():
-            raise ValueError("rows dated after asof are not allowed in a cutoff vintage (no future data)")
-        qasof = np.full(len(d), np.datetime64(c, "ns"))
-        status = "cutoff_vintage"
+
+
+def _classified_frame(d, ev, qasof, params, status, feature_safe):
     out = _classify(d, ev, np.arange(len(d)), qasof, params)
     out = pd.concat([d[_ROW_OUT].reset_index(drop=True), out.drop(columns=["row", "symbol", "date"])], axis=1)
     out["pit_status"] = status
+    out["knowledge_time"] = pd.to_datetime(qasof)
+    out["feature_safe"] = feature_safe
     return out
 
 
-def _validated(evidence):
-    if evidence is None:
-        return validate_ca_evidence(None)
-    if "evidence_rank" not in evidence.columns:
-        raise TypeError("evidence must be validated with validate_ca_evidence")
-    reject_cafef_adjustment(evidence, "evidence")
-    return evidence
+def classify_asof(rows: pd.DataFrame, evidence, *, sessions, params: CAParams) -> pd.DataFrame:
+    """DECISION-TIME corporate-action classification: each row with evidence visible at its own decision time
+    (knowledge_time = row date). This is the causal series and the only feature-safe classification."""
+    _check_params(params)
+    d = _prepare(rows, sessions, params)
+    ev = _map_evidence(d, _evidence_table(evidence), _session_array(sessions))
+    return _classified_frame(d, ev, d.date.to_numpy(dtype="datetime64[ns]"), params, "decision_time", True)
+
+
+def classify_cutoff_vintage(rows: pd.DataFrame, evidence, cutoff, *, sessions, params: CAParams) -> pd.DataFrame:
+    """CUTOFF VINTAGE (revision): every row dated <= cutoff re-classified with evidence published <= cutoff. Earlier
+    rows may reflect knowledge learned after their own date, so the result is NOT feature-safe (feature_safe = False;
+    reconstruct_series refuses it). Rows dated after the cutoff raise."""
+    _check_params(params)
+    c = pd.Timestamp(cutoff)
+    d = _prepare(rows, sessions, params)
+    if (d.date > c).any():
+        raise ValueError("rows dated after the cutoff are not allowed in a cutoff vintage (no future data)")
+    ev = _map_evidence(d, _evidence_table(evidence), _session_array(sessions), c)
+    return _classified_frame(d, ev, np.full(len(d), np.datetime64(c, "ns")), params, "cutoff_vintage", False)
 
 
 def final_classification(rows: pd.DataFrame, evidence: pd.DataFrame | None, *, sessions, params: CAParams) -> pd.DataFrame:
     """RETROSPECTIVE diagnostic: every evidence row, regardless of publication date. Columns are prefixed final_ and
     carry final_known_date = max(decision date, publication dates used) (NaT if a used document's publication date is
     unknown). Never an input to as-of features (reconstruct_series rejects final_ columns)."""
+    _check_params(params)
     d = _prepare(rows, sessions, params)
-    ev = _map_evidence(d, _validated(evidence))
+    ev = _map_evidence(d, _evidence_table(evidence), _session_array(sessions))
     far = np.full(len(d), np.datetime64("2200-01-01", "ns"))
     f = _classify(d, ev, np.arange(len(d)), far, params, final=True).drop(columns=["row", "asof", "symbol", "date"])
     kd = np.where(f.has_visible_evidence & pd.isna(f.evidence_known_date), np.datetime64("NaT", "ns"),
@@ -594,8 +644,22 @@ _SERIES_NEED = ("symbol", "date", "close", "traded", "contiguous", "si", "ca_sta
 
 
 def reconstruct_series(classified: pd.DataFrame) -> pd.DataFrame:
-    """Per-row return components, traded-to-traded returns and forward-cumulative continuity levels from an AS-OF
-    classification (classify_asof). Rejects final_/retro_ columns and CafeF-adjusted columns."""
+    """FEATURE PATH. Per-row return components, traded-to-traded returns and forward-cumulative continuity levels from
+    a DECISION-TIME classification (classify_asof). Fails closed (RevisionNotFeatureSafe) on cutoff vintages or any
+    frame not marked decision_time / feature_safe with knowledge_time == date; rejects final_/retro_/rev_ and
+    CafeF-adjusted columns."""
+    for c in ("pit_status", "feature_safe", "knowledge_time"):
+        if c not in classified.columns:
+            raise RevisionNotFeatureSafe(f"reconstruct_series needs classify_asof output (missing {c})")
+    ok = (classified.pit_status == "decision_time").to_numpy() & (classified.feature_safe.to_numpy() == True)  # noqa: E712
+    ok &= (pd.to_datetime(classified.knowledge_time) == pd.to_datetime(classified.date)).to_numpy()
+    if not ok.all():
+        raise RevisionNotFeatureSafe("only decision-time classifications (knowledge_time == date) are feature-safe; "
+                                     "use revision_series_at for cutoff vintages")
+    return _reconstruct(classified)
+
+
+def _reconstruct(classified: pd.DataFrame) -> pd.DataFrame:
     reject_retrospective(classified, "reconstruct_series")
     reject_cafef_adjustment(classified, "reconstruct_series")
     miss = [c for c in _SERIES_NEED if c not in classified.columns]
@@ -657,9 +721,24 @@ def reconstruct_series(classified: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
-def build_pit_series(rows, evidence, *, sessions, params: CAParams, asof=None) -> pd.DataFrame:
-    """classify_asof + reconstruct_series."""
-    return reconstruct_series(classify_asof(rows, evidence, sessions=sessions, params=params, asof=asof))
+def build_pit_series(rows, evidence, *, sessions, params: CAParams) -> pd.DataFrame:
+    """FEATURE PATH: classify_asof + reconstruct_series (decision-time only; no asof argument by design)."""
+    return reconstruct_series(classify_asof(rows, evidence, sessions=sessions, params=params))
+
+
+_REV_KEEP = ("symbol", "date")
+
+
+def revision_series_at(rows, evidence, knowledge_time, *, sessions, params: CAParams) -> pd.DataFrame:
+    """REVISION-ONLY series: rows dated <= knowledge_time classified and reconstructed with evidence published <=
+    knowledge_time. Every derived column is prefixed rev_ (incl. rev_knowledge_time, rev_feature_safe = False); rev_
+    columns are rejected by the feature path. A value here may be used only by a computation performed at a time >=
+    knowledge_time (e.g. a lookback statistic dated knowledge_time), never as the historical value of an earlier row."""
+    v = classify_cutoff_vintage(rows, evidence, knowledge_time, sessions=sessions, params=params)
+    r = _reconstruct(v)
+    out = r[list(_REV_KEEP)].copy()
+    rest = r.drop(columns=list(_REV_KEEP)).add_prefix("rev_")
+    return pd.concat([out, rest], axis=1)
 
 
 # ------------------------------------------------------------------------------------------------ per-cutoff event table
@@ -678,13 +757,16 @@ def event_table_asof(rows: pd.DataFrame, evidence: pd.DataFrame | None, cutoff, 
     vintage (known_date = event_date) and one more each time later-published evidence (<= cutoff) changes the
     classification (pit_status REVISED_BY_LATER_EVIDENCE). A feature at time t may use a vintage only if
     known_date <= t. Events = rows that are not NO_DISCONTINUITY in some vintage, plus evidence whose ex-date session is
-    not yet observed (EVIDENCE_EX_DATE_NOT_OBSERVED)."""
+    not attached to an observed row (EVIDENCE_EX_DATE_NOT_OBSERVED; ca_reasons gives EX_DATE_NOT_A_MARKET_SESSION,
+    NO_SYMBOL_ROW_ON_EX_DATE or EX_DATE_AFTER_CUTOFF). Pending evidence is never attached to another session."""
     c = pd.Timestamp(cutoff)
     r = rows[pd.to_datetime(rows["date"]) <= c]
-    ev = _validated(evidence)
+    _check_params(params)
+    ev = _evidence_table(evidence)
     ev = ev[ev.published_date.notna() & (ev.published_date <= c)].reset_index(drop=True)
     d = _prepare(r, sessions, params)
-    ev = _map_evidence(d, ev)
+    sess = _session_array(sessions)
+    ev = _map_evidence(d, ev, sess[sess <= np.datetime64(c, "ns")], c)
     dd = d.date.to_numpy(dtype="datetime64[ns]")
     qr, qa = [np.arange(len(d))], [dd]
     if not ev.empty:
@@ -722,7 +804,7 @@ def event_table_asof(rows: pd.DataFrame, evidence: pd.DataFrame | None, cutoff, 
                           "evidence_sources": pend.source_ref.to_numpy(), "evidence_status": pend.evidence_status.to_numpy(),
                           "evidence_known_date": pend.published_date.to_numpy(), "cash_price_units": np.nan,
                           "share_multiplier": np.nan, "tr_identified": False, "pit_status": "EX_DATE_NOT_OBSERVED",
-                          "ca_reasons": ""})
+                          "ca_reasons": pend.pending_reason.to_numpy()})
         out = pd.concat([out, p], ignore_index=True) if len(out) else p
     out = out.reindex(columns=EVENT_TABLE_COLUMNS)
     return out.sort_values(["symbol", "event_date", "known_date"], kind="mergesort").reset_index(drop=True)

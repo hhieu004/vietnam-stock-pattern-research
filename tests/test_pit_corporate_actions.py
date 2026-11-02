@@ -40,6 +40,10 @@ def CL(rows, ev=(), params=PS, **kw):
     return CA.classify_asof(rows, EVD(ev), sessions=S, params=params, **kw)
 
 
+def CV(rows, ev=(), cutoff=None, params=PS):
+    return CA.classify_cutoff_vintage(rows, EVD(ev), cutoff, sessions=S, params=params)
+
+
 def SER(rows, ev=(), params=PS, **kw):
     return CA.reconstruct_series(CL(rows, ev, params, **kw))
 
@@ -180,11 +184,15 @@ def test_missing_session_and_suspension_are_unreliable_not_events():
     assert r2.ca_state == CA.UNRELIABLE and "RESET_CONTEXT" in r2.ca_reasons and "AFTER_GAP" in r2.ca_reasons
 
 
-def test_evidence_inside_a_gap_attaches_to_next_row_but_stays_unknown():
+def test_evidence_inside_a_gap_stays_pending_and_is_never_attached():
     rows = one({}, drop=range(28, 33))
     ev = [SC.ev_row("G", "X", S[30], "stock_split", S[20], split_ratio=2)]
     r = at(SER(rows, ev), S[33])
-    assert r.ca_state == CA.UNRELIABLE and "EVIDENCE_EX_DATE_NOT_A_SESSION" in r.ca_reasons and np.isnan(r.log_k)
+    assert r.ca_state == CA.UNRELIABLE and "AFTER_GAP" in r.ca_reasons and np.isnan(r.log_k)
+    assert r.evidence_ids == "" and not r.has_visible_evidence                  # not attached to the next row
+    t = CA.event_table_asof(rows, EVD(ev), S[40], sessions=S, params=PS)
+    p = t[t.evidence_ids == "G"]
+    assert list(p.ca_state) == [CA.EX_DATE_NOT_OBSERVED] and list(p.ca_reasons) == ["NO_SYMBOL_ROW_ON_EX_DATE"]
 
 
 def test_stale_reference_base():
@@ -313,8 +321,8 @@ def test_late_published_evidence_cannot_backdate():
     assert_frame_equal(base, with_late)                                      # decision-time series unchanged
     assert at(with_late, E).ca_state == CA.UNKNOWN_CAUSE
     for c in (S[30], S[44]):
-        assert_frame_equal(CL(rows[rows.date <= c], late, asof=c), CL(rows[rows.date <= c], (), asof=c))
-    v = CL(rows[rows.date <= S[45]], late, asof=S[45])
+        assert_frame_equal(CV(rows[rows.date <= c], late, c), CV(rows[rows.date <= c], (), c))
+    v = CV(rows[rows.date <= S[45]], late, S[45])
     assert at(v, E).ca_state == CA.CONFIRMED and at(v, E).pit_status == "cutoff_vintage"
     t = CA.event_table_asof(rows, EVD(late), S[50], sessions=S, params=PS)
     t = t[t.event_date == E]
@@ -445,8 +453,8 @@ def test_future_ohlcv_and_metadata_perturbation(panel, c, params):
     assert_frame_equal(CA.event_table_asof(rows, ev, c, sessions=S, params=params),
                        CA.event_table_asof(rows2, ev2, c, sessions=S, params=params))
     pa, pb = rows[rows.date <= c], rows2[rows2.date <= c]
-    assert_frame_equal(CA.classify_asof(pa, ev, sessions=S, params=params, asof=c),
-                       CA.classify_asof(pb, ev2, sessions=S, params=params, asof=c))
+    assert_frame_equal(CA.classify_cutoff_vintage(pa, ev, c, sessions=S, params=params),
+                       CA.classify_cutoff_vintage(pb, ev2, c, sessions=S, params=params))
 
 
 @pytest.mark.parametrize("params", [PS, PR], ids=["strict", "ref_implied"])
@@ -473,8 +481,8 @@ def test_later_verification_cannot_change_earlier_actionable_outputs(panel, para
 
 def test_cutoff_vintage_rejects_future_rows(panel):
     rows, evr = panel
-    with pytest.raises(ValueError, match="after asof"):
-        CA.classify_asof(rows, EVD(evr), sessions=S, params=PS, asof=S[100])
+    with pytest.raises(ValueError, match="after the cutoff"):
+        CA.classify_cutoff_vintage(rows, EVD(evr), S[100], sessions=S, params=PS)
 
 
 # ================================================================ no silent fills; final view separated
@@ -563,8 +571,10 @@ def test_parameters_are_required():
         CA.classify_asof(rows, EVD(), sessions=S, params=None)
     with pytest.raises(ValueError, match="calendar"):
         CA.classify_asof(rows, EVD(), sessions=[], params=PS)
-    with pytest.raises(TypeError, match="validate_ca_evidence"):
-        CA.classify_asof(rows, SC.ev_frame([]), sessions=S, params=PS)
+    with pytest.raises(TypeError):
+        CA.classify_asof(rows, [{"evidence_id": "x"}], sessions=S, params=PS)
+    with pytest.raises(TypeError):
+        CA.classify_asof(rows, EVD(), sessions=S, params=PS, asof=S[10])          # no asof on the feature path
     with pytest.raises(ValueError, match="missing required"):
         CA.classify_asof(rows.drop(columns=["ref_basis"]), EVD(), sessions=S, params=PS)
 
@@ -579,6 +589,176 @@ def test_event_table_schema_and_pending_evidence(panel):
     p = t[t.ca_state == CA.EX_DATE_NOT_OBSERVED]
     assert list(p.evidence_ids) == ["PEND"] and p.log_k.isna().all()
     assert not t.ca_state.eq(CA.NO_DISCONTINUITY).all()
+
+
+# ================================================================ GPT-6 review round 1 (c666209)
+# Finding 1: an ex_date that is not an observed market session must never be promoted on a later session.
+
+FRI_MON = pd.to_datetime(["2014-12-31", "2015-01-02", "2015-01-05", "2015-01-06"])      # Wed, Fri, Mon, Tue (synthetic)
+
+
+def _fri_mon(close_mon=50.0):
+    return pd.DataFrame({"symbol": "X", "date": FRI_MON, "venue": "HOSE", "close": [100.0, 100.0, close_mon, close_mon],
+                         "ref_price": [100.0, 100.0, 50.0, close_mon], "volume_match": 1000, "ref_basis": "prev_close"})
+
+
+def _sat_split(eid="SAT", ex="2015-01-03", pub="2015-01-02", **kw):
+    return SC.ev_row(eid, "X", ex, "stock_split", pub, split_ratio=2, **kw)
+
+
+@pytest.mark.parametrize("close_mon", [50.0, 51.0], ids=["ref_equals_close", "informative_ref"])
+@pytest.mark.parametrize("ex_date", ["2015-01-03", "2015-01-01"], ids=["saturday", "weekday_holiday"])
+def test_gpt6_non_session_ex_date_is_never_promoted(close_mon, ex_date):
+    """GPT-6 counterexample: Friday 2015-01-02 and Monday 2015-01-05 are consecutive sessions; the evidence names a
+    non-session ex-date (Saturday, or a weekday holiday absent from the calendar). Before the fix the Monday row was
+    CONFIRMED with log_k = log(1/2). Now the document stays pending and is not attached to Monday."""
+    rows, ev = _fri_mon(close_mon), [_sat_split(ex=ex_date)]
+    for params in (PS, PR):
+        m = at(CA.build_pit_series(rows, EVD(ev), sessions=FRI_MON, params=params), "2015-01-05")
+        assert m.ca_state != CA.CONFIRMED and m.evidence_ids == "" and not m.has_visible_evidence
+        assert np.isnan(m.ret_split_adjusted) and np.isnan(m.ret_total) and np.isnan(m.share_multiplier)
+        if params is PS:
+            assert np.isnan(m.log_k) and np.isnan(m.ret_continuity)
+        f = at(CA.final_classification(rows, EVD(ev), sessions=FRI_MON, params=params), "2015-01-05")
+        assert f.final_ca_state != CA.CONFIRMED and f.final_evidence_ids == ""
+        assert_frame_equal(CA.build_pit_series(rows, EVD(ev), sessions=FRI_MON, params=params),
+                           CA.build_pit_series(rows, EVD(), sessions=FRI_MON, params=params))
+    t = CA.event_table_asof(rows, EVD(ev), "2015-01-06", sessions=FRI_MON, params=PS)
+    p = t[t.evidence_ids == "SAT"]
+    assert list(p.ca_state) == [CA.EX_DATE_NOT_OBSERVED] and list(p.ca_reasons) == ["EX_DATE_NOT_A_MARKET_SESSION"]
+    assert p.log_k.isna().all() and p.decision_time.isna().all()
+    assert not ((t.event_date == pd.Timestamp("2015-01-05")) & (t.ca_state == CA.CONFIRMED)).any()
+
+
+def test_missing_symbol_row_on_a_market_session():
+    rows = one({31: SC.split(2)}, drop=(30,))
+    ev = [SC.ev_row("MS", "X", S[30], "stock_split", S[20], split_ratio=2)]
+    r = at(SER(rows, ev, PR), S[31])
+    assert r.ca_state == CA.UNRELIABLE and "AFTER_GAP" in r.ca_reasons and r.evidence_ids == "" and np.isnan(r.log_k)
+    p = CA.event_table_asof(rows, EVD(ev), S[40], sessions=S, params=PS).query("evidence_ids == 'MS'")
+    assert list(p.ca_reasons) == ["NO_SYMBOL_ROW_ON_EX_DATE"]
+
+
+def test_ex_date_correction_known_later():
+    """Wrong (Saturday) ex-date published Friday; a correction naming Monday is published Wednesday. Monday's decision-time
+    classification cannot use the correction; the event table revises Monday only from Wednesday; the wrong document
+    stays pending."""
+    rows = _fri_mon(51.0)
+    sess = FRI_MON.append(pd.to_datetime(["2015-01-07", "2015-01-08"]))
+    rows = pd.concat([rows, pd.DataFrame({"symbol": "X", "date": sess[-2:], "venue": "HOSE", "close": 51.0,
+                                          "ref_price": 51.0, "volume_match": 1000, "ref_basis": "prev_close"})])
+    wrong, fix = _sat_split(), _sat_split("FIX", ex="2015-01-05", pub="2015-01-07")
+    a = CA.build_pit_series(rows, EVD([wrong]), sessions=sess, params=PS)
+    b = CA.build_pit_series(rows, EVD([wrong, fix]), sessions=sess, params=PS)
+    assert_frame_equal(a, b)                                                   # correction published after Monday
+    assert at(b, "2015-01-05").ca_state == CA.UNKNOWN_CAUSE
+    t = CA.event_table_asof(rows, EVD([wrong, fix]), "2015-01-08", sessions=sess, params=PS)
+    mon = t[t.event_date == pd.Timestamp("2015-01-05")]
+    assert list(mon.ca_state) == [CA.UNKNOWN_CAUSE, CA.CONFIRMED]
+    assert list(mon.known_date) == list(pd.to_datetime(["2015-01-05", "2015-01-07"]))
+    assert list(t[t.evidence_ids == "SAT"].ca_reasons) == ["EX_DATE_NOT_A_MARKET_SESSION"]
+    t6 = CA.event_table_asof(rows, EVD([wrong, fix]), "2015-01-06", sessions=sess, params=PS)
+    assert not (t6.ca_state == CA.CONFIRMED).any()
+
+
+def test_advance_notice_ex_date_after_cutoff_is_pending():
+    rows = one({30: SC.split(2)})
+    ev = [SC.ev_row("ADV", "X", S[30], "stock_split", S[20], split_ratio=2)]
+    p = CA.event_table_asof(rows, EVD(ev), S[25], sessions=S, params=PS).query("evidence_ids == 'ADV'")
+    assert list(p.ca_reasons) == ["EX_DATE_AFTER_CUTOFF"] and list(p.known_date) == [S[20]]
+    assert at(SER(rows, ev), E).ca_state == CA.CONFIRMED                       # exact session match: attached
+
+
+# Finding 2: evidence_rank (or any derived column) must never bypass validation.
+
+def _forged():
+    raw = SC.ev_frame([SC.ev_row("FG", "X", E, "stock_split", S[20], status="UNVERIFIED", split_ratio=2)])
+    return raw.assign(evidence_rank=3)
+
+
+def _entry_points(rows, ev, params):
+    yield lambda: CA.classify_asof(rows, ev, sessions=S, params=params)
+    yield lambda: CA.build_pit_series(rows, ev, sessions=S, params=params)
+    yield lambda: CA.event_table_asof(rows, ev, S[59], sessions=S, params=params)
+    yield lambda: CA.classify_cutoff_vintage(rows, ev, S[59], sessions=S, params=params)
+    yield lambda: CA.revision_series_at(rows, ev, S[59], sessions=S, params=params)
+    yield lambda: CA.final_classification(rows, ev, sessions=S, params=params)
+
+
+def test_gpt6_forged_evidence_rank_is_rejected_everywhere():
+    rows = one({30: SC.split(2)})
+    pv = P(min_evidence="PRIMARY_VERIFIED")
+    for call in _entry_points(rows, _forged(), pv):
+        with pytest.raises(CA.CAEvidenceError, match="evidence_rank"):
+            call()
+    good = EVD(_forged().drop(columns="evidence_rank"))
+    good.table["evidence_rank"] = 3                                     # tampering with the validated table: ignored
+    good.table["evidence_status"] = "PRIMARY_VERIFIED"
+    r = at(CA.classify_asof(rows, good, sessions=S, params=pv), E)
+    assert r.ca_state == CA.UNKNOWN_CAUSE and r.evidence_ids == ""          # rank recomputed from the raw status
+    assert at(CA.classify_asof(rows, good, sessions=S, params=P(min_evidence="UNVERIFIED")), E).ca_state == CA.CONFIRMED
+    with pytest.raises(AttributeError):
+        good.raw = _forged()                                                 # frozen
+
+
+@pytest.mark.parametrize("mutate,err", [
+    (lambda r: r.assign(evidence_status="BOGUS"), "evidence_status"),
+    (lambda r: r.assign(published_basis=""), "published_basis"),
+    (lambda r: r.assign(source_ref=""), "source_ref"),
+    (lambda r: r.assign(ex_date="2015/03/30"), "ISO"),
+    (lambda r: r.assign(split_ratio=""), "required"),
+    (lambda r: r.drop(columns="notes"), "columns"),
+    (lambda r: r.assign(extra_col=1), "columns")])
+def test_malformed_evidence_fails_at_every_entry_point(mutate, err):
+    rows = one({30: SC.split(2)})
+    raw = SC.ev_frame([SC.ev_row("MF", "X", E, "stock_split", S[20], split_ratio=2)])
+    bad = mutate(raw)
+    for call in _entry_points(rows, bad, PS):
+        with pytest.raises(CA.CAEvidenceError, match=err):
+            call()
+    v = EVD(raw)
+    object.__setattr__(v, "raw", bad)                    # even a tampered ValidatedEvidence is re-validated
+    for call in _entry_points(rows, v, PS):
+        with pytest.raises(CA.CAEvidenceError, match=err):
+            call()
+
+
+# Finding 3: cutoff-vintage revisions must never be passed off as feature-ready historical returns.
+
+def test_gpt6_cutoff_vintage_cannot_become_feature_ready():
+    """Event on day 10, evidence first published day 20. No feature-safe value for day 10 may reflect day-20
+    information; the revision exists only in rev_ columns tied to its knowledge time."""
+    rows = SC.make_symbol("X", 0, 40, 50.0, 1, {10: SC.split(2)})
+    ev = EVD([SC.ev_row("L", "X", S[10], "stock_split", S[20], split_ratio=2)])
+    upto = rows[rows.date <= S[20]]
+    feat = CA.build_pit_series(rows, ev, sessions=S, params=PS)
+    d10 = at(feat, S[10])
+    assert d10.ca_state == CA.UNKNOWN_CAUSE and np.isnan(d10.ret_continuity) and bool(d10.feature_safe)
+    assert (feat.knowledge_time == feat.date).all() and (feat.pit_status == "decision_time").all()
+    assert_frame_equal(feat, CA.build_pit_series(rows, EVD(), sessions=S, params=PS))
+    with pytest.raises(TypeError):
+        CA.build_pit_series(upto, ev, sessions=S, params=PS, asof=S[20])
+    vint = CA.classify_cutoff_vintage(upto, ev, S[20], sessions=S, params=PS)
+    assert at(vint, S[10]).ca_state == CA.CONFIRMED and not vint.feature_safe.any()
+    with pytest.raises(CA.RevisionNotFeatureSafe):
+        CA.reconstruct_series(vint)
+    for forged in (vint.assign(pit_status="decision_time"),                            # relabelled vintage
+                   vint.assign(pit_status="decision_time", feature_safe=True),          # knowledge_time still day 20
+                   CA.classify_asof(upto, ev, sessions=S, params=PS).assign(knowledge_time=S[20]),
+                   CA.classify_asof(upto, ev, sessions=S, params=PS).drop(columns="pit_status")):
+        with pytest.raises(CA.RevisionNotFeatureSafe):
+            CA.reconstruct_series(forged)
+    rev = CA.revision_series_at(rows[rows.date <= S[20]], ev, S[20], sessions=S, params=PS)
+    assert all(c in ("symbol", "date") or c.startswith("rev_") for c in rev.columns)
+    r10 = at(rev, S[10])
+    assert np.isfinite(r10.rev_ret_continuity) and not r10.rev_feature_safe and r10.rev_knowledge_time == S[20]
+    with pytest.raises(ValueError, match="retrospective"):
+        CA.reconstruct_series(feat.merge(rev, on=["symbol", "date"]))
+    with pytest.raises(ValueError, match="retrospective"):
+        CA.classify_asof(rows.merge(rev[["symbol", "date", "rev_log_k"]], on=["symbol", "date"]), ev, sessions=S,
+                         params=PS)
+    with pytest.raises(ValueError, match="after the cutoff"):
+        CA.revision_series_at(rows, ev, S[20], sessions=S, params=PS)
 
 
 # ================================================================ legacy sources unchanged
