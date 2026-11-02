@@ -395,6 +395,55 @@ B (effective_end=2014-12-31, no known date): state=CONFIRMED_CORPORATE_ACTION re
 
 **Rerun:** **558 passed, 4 skipped** (377 earlier + 181). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
 
+### PR 4 remediation after ASTRA's SECOND audit (NO-GO on 7e19b9d; GPT-6 concurred)
+
+This was a bounded remediation: four defects, the return-span label and the rights-rule history contract. There was no module rewrite, and F1–F5, E1–E5 and the rights-rule `end_known_date` logic are unchanged.
+
+**Reproduced on 7e19b9d before editing** (synthetic; script output):
+```
+B1 rows 09:00 + available 18:00: accepted, feature_safe=True
+B2 complete account: +4.00%
+B2 filtered series[traded]: +108.00%
+B2 feature_safe=False input: +4.00%
+B3 cycle, 24 permutations: accepted=18 rejected=6
+B4 split_ratio=inf: state=CONFIRMED_CORPORATE_ACTION verified=True m=inf
+Label span=2: ret_span_sessions=2.0 basis=single_period_gross_entitlement_ex_date_accrual
+```
+
+**After the fix:**
+```
+B1 rows 09:00 + available 18:00: raised InputProvenanceError: rows.date: session labels must be date-only (a time of day was supplied)
+B2 complete account: +4.00%
+B2 filtered series[traded]: raised ClassificationIntegrityError: entitlement_account: the supplied history is not the complete classified sequence (rows missing, reo
+B2 feature_safe=False input: raised RevisionNotFeatureSafe: entitlement_account accepts decision-time, feature-safe rows only
+B3 cycle, 24 permutations: accepted=0 rejected=24
+B4 split_ratio=inf: raised CAEvidenceError: split_ratio: non-finite values (inf) are not valid economic terms
+Label span=2: ret_span_sessions=2.0 basis=chained_links_hypothetical_reinvested_ex_date_close
+```
+
+**Fixes:**
+- **B1. Session labels.** Row `date` values, the `sessions` calendar, cutoffs and `start_date` must be date-only and timezone-naive. A time of day (even one second), a timezone, a missing or a malformed value is rejected before any decision-clock arithmetic (`_date_labels`).
+- **B2. `entitlement_account`.** It now requires a complete decision-time `build_pit_series` output:
+  - provenance: `decision_time`, `feature_safe`, and `knowledge_time == date`, else `RevisionNotFeatureSafe`;
+  - an unbroken classified predecessor chain (date and close), else `ClassificationIntegrityError`.
+
+  Filtered histories that omit a no-trade ex-date or a cash-dividend row are rejected.
+- **B3. Supersession cycles.** Cycle detection uses the complete per-(document, action) edge graph, walking every node, so the result no longer depends on row order. Valid evidence is permutation-invariant.
+- **B4. Non-finite terms.** Infinite terms are rejected at validation; NaN in a required term was already rejected. A theoretical reference must be finite and greater than the tolerance, otherwise `IMPLIED_REFERENCE_INVALID` → `NOT_IDENTIFIED`. Entitlements are released or verified only if finite and valid (a defence-in-depth guard).
+- **Return-span label.**
+  - `gross_entitlement_link_basis` = `single_link_gross_entitlement_ex_date_accrual` (per link).
+  - `ret_gross_entitlement_basis` = `single_link_…` for a one-session span, `chained_links_hypothetical_reinvested_ex_date_close` for a multi-session span, and `""` when unidentified.
+  - `index_basis` labels the reinvested index.
+  - The 100 → 90 (+10) → 99 example still gives index +10% and account +9%.
+- **Rights-rule history contract.** `assert_rights_rules_append_only(previous, current)` rejects removed or rewritten rule rows; extensions must be new dated rows. The docs state that a current snapshot does not prove historical availability.
+
+**Tests:** 37 new or updated tests in `tests/test_pit_corporate_actions.py`, which now has 218. Two earlier label assertions were updated to the new labels.
+
+**Rerun:** **595 passed, 4 skipped** (377 earlier + 218). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
+
+**Mutation harness**, now committed for reproducibility: `scripts/pr4_mutation/mutants.py` (54 mutant specifications: the 42 earlier ones and 12 new) and `run_mutants.sh`.
+_Targeted results (12 new mutants) are recorded in the follow-up commit and in `scripts/pr4_mutation/RESULTS.md`._
+
 ## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
 
 Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:

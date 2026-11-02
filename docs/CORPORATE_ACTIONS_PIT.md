@@ -33,6 +33,7 @@ Module: `hoseqa/pit_corporate_actions.py`. Tests: `tests/test_pit_corporate_acti
 
 | Column | Type | Rule |
 |---|---|---|
+| `date` (row) and every `sessions` entry | **Date-only, timezone-naive session label** (ASTRA B1) | A time of day (even one second), a timezone, a missing or a malformed value is **rejected** (`InputProvenanceError` for rows, `ValueError` for the calendar and cutoffs) before any decision-clock arithmetic, because the decision instant is `date + decision_time_local`. |
 | `knowledge_time` | **Date-only session label**: `YYYY-MM-DD` or a naive midnight timestamp | Must equal the row date. A time of day (e.g. `2015-03-02 18:00`, **or even 14:00, before the decision instant**) or any timezone-aware value is **rejected, never truncated**. Availability instants do not belong here. |
 | `row_available_at` | ISO 8601 instant **with a UTC offset** | Must be ≤ the session's decision instant (`date + decision_time_local`, Asia/Ho_Chi_Minh). Required on every row when `input_vintage = verified_per_row`. |
 | `feature_safe` | bool | Must be True |
@@ -134,6 +135,11 @@ The output's `knowledge_time` is the row date (session label), `feature_safe = T
   - **No `end_known_date`:** the end is retrospectively learned metadata. It is **never** used in as-of decisions; the rule continues as known. It is honoured only in `final_classification`. Inserting or removing such an end, or an end published after the decision, cannot change any decision-time output, cutoff vintage before its availability, or event table. This is tested with paired tables under both policies.
   - **A continuing rule plus a visible successor** with a different outcome gives `RIGHTS_RULE_CONFLICT` (fail closed).
   - **Validation.** `end_known_date` requires `effective_end` and `end_known_basis`, and cannot precede `public_date`.
+- **Historical contract** (ASTRA second audit). A rights-rule table is an **append-only, versioned record**.
+  - A previously supplied rule row may never be removed or rewritten.
+  - A later-learned change, such as extending a known `effective_end`, must be a **new rule row** with its own `public_date` / `end_known_date`.
+  - `assert_rights_rules_append_only(previous, current)` enforces this between two supplied versions.
+  - A single current snapshot without its version history is **not evidence** of what was available historically, and the module makes no such claim.
 - Disagreeing applicable rules give `RIGHTS_RULE_CONFLICT`, which is UNKNOWN.
 - A rights issue never identifies split-adjusted or gross-entitlement returns: holder decisions are not modelled.
 
@@ -190,9 +196,10 @@ ret_X(t) = Σ_{i ∈ (j, t]} X_i   over the traded-to-traded span (NaN if any te
 
 | Object | Column / function | Meaning | Not |
 |---|---|---|---|
-| Single-period gross entitlement return | `ret_gross_entitlement` (`ret_gross_entitlement_basis = single_period_gross_entitlement_ex_date_accrual`) | `(m C_t + D)/C_prev` for one link, ex-date accrual | Not "total shareholder return" |
-| Hypothetical reinvested index | `index_reinvested_hypothetical` (chained `gent`) | Every entitlement reinvested at the ex-date close | Not executable |
-| Hypothetical cash-retaining account | `entitlement_account(series, symbol, start)` (`account_basis = hypothetical_buy_and_hold_cash_retained_ex_date_accrual`) | Shares multiplied by `m`; cash `D × shares` retained uninvested | Not investor P&L |
+| Per-link gross entitlement | `gross_entitlement_log_i` (`gross_entitlement_link_basis = single_link_gross_entitlement_ex_date_accrual`) | `(m C_i + D)/C_{i−1}` for one consecutive-session link, ex-date accrual | Not "total shareholder return" |
+| Span return | `ret_gross_entitlement`, with `ret_gross_entitlement_basis` = `single_link_gross_entitlement_ex_date_accrual` when the traded-to-traded span is one session, `chained_links_hypothetical_reinvested_ex_date_close` when it spans several sessions (no-trade rows in between), and `""` when unidentified | Sum of per-link logs | A multi-session span is **not** a single-period return (ASTRA label correction) |
+| Hypothetical reinvested index | `index_reinvested_hypothetical` (chained `gent`; `index_basis = hypothetical_reinvested_at_ex_date_close`) | Every entitlement reinvested at the ex-date close | Not executable |
+| Hypothetical cash-retaining account | `entitlement_account(series, symbol, start)` (`account_basis = hypothetical_buy_and_hold_cash_retained_ex_date_accrual`) | Shares multiplied by `m`; cash `D × shares` retained uninvested. **ASTRA B2:** accepts only a complete decision-time `build_pit_series` output. It rejects revisions (`feature_safe = False`, other `pit_status`, shifted `knowledge_time`: `RevisionNotFeatureSafe`) and any history whose rows lost their classified predecessor or close (filtered no-trade or ex-date rows: `ClassificationIntegrityError`) | Not investor P&L |
 
 **Worked example** (ASTRA): 100 → 90 with D = 10, then 99.
 - The index gives +10%.
@@ -286,4 +293,8 @@ Counterexamples were reproduced on `09ea70a` before editing (scratchpad script `
 | E2 | Rights TERP applied above the reference without any rule (log_k > 0); later (GPT-6, f78b5d4) an undated same-row `effective_end` on a public rule changed earlier as-of results | Rights gated on dated venue rules (below / at / above); no rule → UNKNOWN; rule ends need their own `end_known_date` (as-of), undated ends are retrospective-only | `test_astra_e2_*`, `test_gpt6_rights_rule_*` | No real rule committed; rule content and end publication dates would need primary sources |
 | E3 | Two distinct D = 30 entitlements collapsed into one (−2% instead of +1%) | `document_id` / `action_id`, supersession, ambiguity check | `test_astra_e3_*` | Action identity depends on the evidence provider |
 | E4 | Chained `log((mC+D)/C)` labelled "total shareholder return" (+10% vs +9% cash retained) | Renamed to a single-period gross entitlement; hypothetical index and account separated | `test_astra_e4_*` | No executable P&L (payment, tax, delivery) |
+| B1 (2nd audit) | 09:00 session labels + 15:00 clock → decision instant at midnight; 18:00 data accepted | Rows, calendar and cutoffs must be date-only, timezone-naive; rejected before clock arithmetic | `test_astra2_b1_*` (5 labels × 2 vintages × with/without `knowledge_time`; second-level offsets; NaT / malformed) | Calendar completeness is trusted |
+| B2 (2nd audit) | `entitlement_account(series[series.traded])` dropped a no-trade reverse split: +108% instead of +4% | Account checks provenance and complete predecessor chain (date and close) | `test_astra2_b2_*` (filtered, omitted cash row, revised close, revisions) | Optional helper; hypothetical only |
+| B3 (2nd audit) | Supersession cycle hidden by another action of the same document (18/24 orders accepted) | Per-(document, action) edge graph; every node walked | `test_astra2_b3_*` (24 permutations rejected; valid evidence permutation-invariant) | — |
+| B4 (2nd audit) | `split_ratio = inf` → `CONFIRMED`, `entitlement_verified = True` | Non-finite terms rejected; implied reference must be finite and > tolerance; entitlements finite (defence in depth) | `test_astra2_b4_*` (inf / −inf / nan per type; 1e308 and 1e12 ratios) | Domain plausibility beyond positivity / tolerance not modelled |
 | E5 | Ordinary rows released `D = 0`, `m = 1` as if verified | Absence policy (C8); `entitlement_basis` / `entitlement_verified`; small undetected dividends labelled | `test_astra_e5_*` | No census to verify absence |

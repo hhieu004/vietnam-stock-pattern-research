@@ -175,6 +175,7 @@ REASONS = {
     "RIGHTS_RULE_CONFLICT": "applicable rights rules disagree",
     "RIGHTS_NO_ADJUSTMENT_RULE": "rights rule: no reference adjustment for this subscription price",
     "CASH_NOT_BELOW_BASE": "cash entitlement >= witness base",
+    "IMPLIED_REFERENCE_INVALID": "theoretical reference non-finite, non-positive or not distinguishable from zero",
     "EFFECT_WITHIN_TOLERANCE": "evidence-implied reference change is within the tolerance",
     "ENTITLEMENT_ABSENCE_NOT_VERIFIED": "no evidence; absence of entitlements not verified (policy 'unknown')",
     "ENTITLEMENT_RETURN_NOT_IDENTIFIED": "gross entitlement return not identified for the span",
@@ -285,11 +286,32 @@ def _num(s: pd.Series, col: str) -> pd.Series:
     out = pd.to_numeric(s.where(~blank, None), errors="coerce")
     if (out.isna() & ~blank).any():
         raise CAEvidenceError(f"{col}: non-numeric values")
+    if np.isinf(out.astype(float)).any():
+        raise CAEvidenceError(f"{col}: non-finite values (inf) are not valid economic terms")
     return out.astype(float)
 
 
+def _date_labels(values, what: str, err=ValueError) -> pd.Series:
+    """B1: session labels must be canonical DATE-ONLY, timezone-naive dates. A time of day, a timezone, a missing or a
+    malformed value is rejected BEFORE any decision-clock arithmetic (the decision instant is date + clock)."""
+    s = pd.Series(values).reset_index(drop=True)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            t = pd.to_datetime(s, errors="coerce")
+    except (ValueError, TypeError) as exc:
+        raise err(f"{what}: unparseable session labels ({exc})") from None
+    if not pd.api.types.is_datetime64_any_dtype(t) or getattr(t.dt, "tz", None) is not None:
+        raise err(f"{what}: session labels must be timezone-naive dates")
+    if t.isna().any():
+        raise err(f"{what}: missing or malformed session labels")
+    if (t != t.dt.normalize()).any():
+        raise err(f"{what}: session labels must be date-only (a time of day was supplied)")
+    return t.astype("datetime64[ns]")
+
+
 def _session_array(sessions) -> np.ndarray:
-    sess = np.sort(pd.to_datetime(pd.Series(sessions)).unique()).astype("datetime64[ns]")
+    sess = np.sort(_date_labels(sessions, "sessions").unique()).astype("datetime64[ns]")
     if len(sess) == 0:
         raise ValueError("sessions: an explicit market session calendar is required")
     return sess
@@ -394,14 +416,16 @@ def validate_ca_evidence(raw) -> ValidatedEvidence:
         tp, sp = tgt.published_date.iloc[0], e.published_date[i]
         if pd.isna(sp) or (pd.notna(tp) and sp < tp):
             raise CAEvidenceError(f"{e.document_id[i]}: a superseding document must be dated on/after the superseded one")
-    for t_ in e.document_id[sup != ""].unique():                 # no cycles
-        seen, cur = set(), t_
-        while cur:
+    # B3: one edge per (document, action) node -> (superseded document, same action); every node is walked, so the
+    # check does not depend on row order or on other actions of the same document
+    edge = {(d_, a_): (s_, a_) for d_, a_, s_ in zip(e.document_id, e.action_id, sup) if s_}
+    for start in edge:
+        seen, cur = set(), start
+        while cur in edge:
             if cur in seen:
-                raise CAEvidenceError("supersession cycle")
+                raise CAEvidenceError(f"supersession cycle in action {start[1]}")
             seen.add(cur)
-            nxt = e.loc[e.document_id == cur, "supersedes_document_id"]
-            cur = nxt.iloc[0] if len(nxt) else ""
+            cur = edge[cur]
     for c in _TERMS:
         e[c] = _num(e[c], c)
     need = {"cash_dividend": ("cash_vnd_per_share",), "stock_dividend": ("stock_ratio",), "bonus_issue": ("stock_ratio",),
@@ -483,6 +507,26 @@ def validate_rights_rules(raw) -> RightsRules:
     return RightsRules(raw=raw, table=r)
 
 
+def assert_rights_rules_append_only(previous, current) -> RightsRules:
+    """Historical rights-rule CONTRACT (ASTRA second audit). A rights-rule table is an append-only, versioned record:
+    every rule row that was ever supplied (a previously validated table) must reappear UNCHANGED in any later table;
+    nothing may be removed or rewritten. A later-learned change (e.g. an extension of a known effective_end) must be a
+    NEW row (new rule_id) with its own public_date / end_known_date provenance, never an overwrite of the old row. This
+    function enforces the contract between two supplied versions; it cannot prove that a single current snapshot was
+    available historically -- a snapshot without its version history is not evidence of historical availability."""
+    prev, cur = validate_rights_rules(previous), validate_rights_rules(current)
+    norm = lambda t: t.raw.astype(object).fillna("").astype(str).apply(lambda c: c.str.strip()).set_index("rule_id")  # noqa: E731
+    p_, c_ = norm(prev), norm(cur)
+    missing = sorted(set(p_.index) - set(c_.index))
+    if missing:
+        raise CAEvidenceError(f"rights rules are append-only: previously supplied rule(s) removed {missing}")
+    changed = sorted(r for r in p_.index if not p_.loc[r].equals(c_.loc[r]))
+    if changed:
+        raise CAEvidenceError(f"rights rules are append-only: previously supplied rule(s) rewritten {changed}; "
+                              "record a later-learned change as a new dated rule row")
+    return cur
+
+
 def _rules_table(rules) -> pd.DataFrame:
     return validate_rights_rules(rules).table
 
@@ -543,7 +587,7 @@ def _prepare(rows: pd.DataFrame, sessions, params: CAParams, input_vintage: str)
     for c, v in ROW_OPTIONAL.items():
         if c not in d.columns:
             d[c] = v
-    d["date"] = pd.to_datetime(d["date"])
+    d["date"] = _date_labels(d["date"], "rows.date", InputProvenanceError).to_numpy()
     d = d.sort_values(["symbol", "date"], kind="mergesort").reset_index(drop=True)
     if d.duplicated(["symbol", "date"]).any():
         raise InputProvenanceError("rows: duplicate (symbol, date) -- several vintages of one row are not allowed")
@@ -770,6 +814,17 @@ def _implied_ref(c: dict, B: float, venue, date, k, rules: pd.DataFrame, rank: i
     return (B + p * r) / (1 + r), "", False
 
 
+def _valid_implied(res, B: float, tol: float):
+    """B4: a theoretical reference must be a finite, positive price distinguishable from zero (> tolerance) and the
+    base must be finite and positive; otherwise the event is NOT_IDENTIFIED."""
+    Rs, why, ident = res
+    if Rs is None:
+        return res
+    if not (np.isfinite(B) and B > 0 and np.isfinite(Rs) and Rs > tol):
+        return None, "IMPLIED_REFERENCE_INVALID", False
+    return res
+
+
 # ------------------------------------------------------------------------------------------------ core classification
 
 def _add(s, code):
@@ -829,7 +884,7 @@ def _classify(d: pd.DataFrame, ev: pd.DataFrame, rules: pd.DataFrame, qrow: np.n
         if unrel[j]:
             # F1: only a SOLE REF_UNINFORMATIVE flag can be resolved, and only by matching, uncontradicted evidence
             if uninf[j] and c is not None and not c["contradictory"]:
-                Rs, why, ident = _implied_ref(c, B[j], venues[j], dates[j], qasof[j], rules, rank, final)
+                Rs, why, ident = _valid_implied(_implied_ref(c, B[j], venues[j], dates[j], qasof[j], rules, rank, final), B[j], tol)
                 if Rs is not None and abs(R[j] - Rs) <= tol and abs(Rs - B[j]) > tol:
                     state[j], logk[j], basis[j] = CONFIRMED, g[j], "reference_confirmed_by_evidence"
                     extra[j] = _add(extra[j], "REF_UNINFORMATIVE_RESOLVED_BY_EVIDENCE")
@@ -857,7 +912,7 @@ def _classify(d: pd.DataFrame, ev: pd.DataFrame, rules: pd.DataFrame, qrow: np.n
             else:
                 logk[j], basis[j] = g[j], "reference_only_unexplained"
             continue
-        Rs, why, ident = _implied_ref(c, B[j], venues[j], dates[j], qasof[j], rules, rank, final)
+        Rs, why, ident = _valid_implied(_implied_ref(c, B[j], venues[j], dates[j], qasof[j], rules, rank, final), B[j], tol)
         if why:
             extra[j] = _add(extra[j], why)
         if Rs is None:
@@ -893,6 +948,8 @@ def _classify(d: pd.DataFrame, ev: pd.DataFrame, rules: pd.DataFrame, qrow: np.n
 
 def _entitlements(c):
     m = c["m_split"] if "split" in c["groups"] else 1.0 + c["s"]
+    if not (np.isfinite(m) and m > 0 and np.isfinite(c["D"]) and c["D"] >= 0):
+        return np.nan, np.nan, ""                                # B4: never 'verified' with non-finite terms
     return c["D"], m, "evidence_confirmed"
 
 
@@ -943,6 +1000,7 @@ def classify_cutoff_vintage(rows: pd.DataFrame, evidence, cutoff, *, sessions, p
                             rights_rules=None) -> pd.DataFrame:
     """CUTOFF VINTAGE (revision): rows dated <= cutoff with evidence available by the cutoff session's decision instant.
     NOT feature-safe."""
+    _date_labels([cutoff], "cutoff")                             # B1: date-only label (validated, value unchanged)
     c = pd.Timestamp(cutoff)
     if (pd.to_datetime(rows["date"]) > c).any():
         raise ValueError("rows dated after the cutoff are not allowed in a cutoff vintage (no future data)")
@@ -1055,7 +1113,13 @@ def _reconstruct(classified: pd.DataFrame, sessions) -> pd.DataFrame:
                                dtype=object)
     d["ret_span_sessions"] = np.where(np.isfinite(j), si - si[jj], np.nan)
     d["ret_reasons"] = reasons
-    d["ret_gross_entitlement_basis"] = "single_period_gross_entitlement_ex_date_accrual"
+    # per-link quantity vs span: one link = single-period gross entitlement; several links (no-trade sessions in
+    # between) = chained links, i.e. a hypothetical reinvestment at each intermediate ex-date close
+    d["gross_entitlement_link_basis"] = "single_link_gross_entitlement_ex_date_accrual"
+    span = d.ret_span_sessions.to_numpy()
+    has = np.isfinite(d.ret_gross_entitlement.to_numpy())
+    d["ret_gross_entitlement_basis"] = np.where(~has, "", np.where(span == 1, "single_link_gross_entitlement_ex_date_accrual",
+                                                                     "chained_links_hypothetical_reinvested_ex_date_close"))
     brk = first | ~np.isfinite(lk) | ~link
     seg = pd.Series(brk.astype(int)).groupby(sym).cumsum().to_numpy()
     step = np.where(brk, 0.0, lk)
@@ -1068,6 +1132,7 @@ def _reconstruct(classified: pd.DataFrame, sessions) -> pd.DataFrame:
     icum = pd.Series(np.where(ibrk, 0.0, gent)).groupby([sym, iseg]).cumsum().to_numpy()
     d["index_segment"] = iseg
     d["index_reinvested_hypothetical"] = np.exp(icum)
+    d["index_basis"] = "hypothetical_reinvested_at_ex_date_close"
     return d
 
 
@@ -1093,10 +1158,29 @@ def entitlement_account(series: pd.DataFrame, symbol: str, start_date) -> pd.Dat
     payment delay, delivery or tradability modelled). value_ratio = (shares * C + cash) / C_start. Fails closed (NaN
     from the first row whose entitlements or link are not identified)."""
     reject_retrospective(series, "entitlement_account")
-    s = series[(series.symbol == symbol) & (pd.to_datetime(series.date) >= pd.Timestamp(start_date))]
+    need = ("pit_status", "feature_safe", "knowledge_time", "prev_date", "prev_close", "link", "entitlement_identified",
+            "entitlement_cash_price_units", "entitlement_share_multiplier", "close")
+    miss = [c for c in need if c not in series.columns]
+    if miss:
+        raise RevisionNotFeatureSafe(f"entitlement_account needs a build_pit_series output (missing {miss})")
+    start = pd.Timestamp(_date_labels([start_date], "start_date").iloc[0])
+    s = series[(series.symbol == symbol) & (pd.to_datetime(series.date) >= start)]
     s = s.sort_values("date").reset_index(drop=True)
     if s.empty:
         raise ValueError("no rows for the account")
+    # B2: provenance -- decision-time, feature-safe rows only (no revisions)
+    ok_prov = (s.pit_status == "decision_time").to_numpy() & (s.feature_safe.to_numpy() == True)  # noqa: E712
+    ok_prov &= (pd.to_datetime(s.knowledge_time) == pd.to_datetime(s.date)).to_numpy()
+    if not ok_prov.all():
+        raise RevisionNotFeatureSafe("entitlement_account accepts decision-time, feature-safe rows only")
+    # B2: completeness -- every row after the start must keep the predecessor (date and close) it was classified
+    # with, so a filtered frame cannot silently drop an entitlement row (e.g. a no-trade ex-date)
+    pd_ = pd.to_datetime(s.prev_date).to_numpy(dtype="datetime64[ns]")[1:]
+    dt_ = pd.to_datetime(s.date).to_numpy(dtype="datetime64[ns]")[:-1]
+    pc_, c_ = s.prev_close.to_numpy(dtype=float)[1:], s.close.to_numpy(dtype=float)[:-1]
+    if len(s) > 1 and not ((pd_ == dt_).all() and np.allclose(pc_, c_, rtol=0, atol=1e-12)):
+        raise ClassificationIntegrityError("entitlement_account: the supplied history is not the complete classified "
+                                           "sequence (rows missing, reordered or revised)")
     shares, cash, ok = 1.0, 0.0, True
     out = []
     for i, r in s.iterrows():
@@ -1136,6 +1220,7 @@ def event_table_asof(rows: pd.DataFrame, evidence, cutoff, *, sessions, params: 
     Pending vintages (EVIDENCE_EX_DATE_NOT_OBSERVED) per document-action whose ex-date row is not observed:
     EX_DATE_NOT_YET_OBSERVED until the ex-date's first session >= ex_date, then EX_DATE_NOT_A_MARKET_SESSION /
     NO_SYMBOL_ROW_ON_EX_DATE; ends when the row is observed or the document is superseded."""
+    _date_labels([cutoff], "cutoff")                             # B1: date-only label (validated, value unchanged)
     c = pd.Timestamp(cutoff)
     cn = np.datetime64(c, "ns")
     r = rows[pd.to_datetime(rows["date"]) <= c]

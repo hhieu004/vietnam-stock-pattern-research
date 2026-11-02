@@ -94,7 +94,7 @@ def test_cash_dividend_reference_reset_vs_gross_entitlement_return():
     assert np.isclose(s.ret_split_adjusted, np.log(x.close / B))
     assert s.ret_gross_entitlement > s.ret_raw and not np.isclose(s.ret_gross_entitlement, s.ret_continuity, atol=1e-6)
     assert np.isclose(s.ret_continuity - s.ret_gross_entitlement, np.log(x.close * B / ((B - 2.0) * (x.close + 2.0))))
-    assert s.ret_gross_entitlement_basis == "single_period_gross_entitlement_ex_date_accrual"
+    assert s.ret_gross_entitlement_basis == "single_link_gross_entitlement_ex_date_accrual"   # one-session span
 
 
 def test_cash_dividend_without_evidence_is_not_a_corporate_action():
@@ -1090,7 +1090,10 @@ def test_astra_e4_reinvested_index_vs_cash_retaining_account():
     acct = CA.entitlement_account(s, "E", S[1])
     assert np.isclose(acct.value_ratio.iloc[-1], 1.09) and acct.cash.iloc[-1] == 10
     assert (acct.account_basis == "hypothetical_buy_and_hold_cash_retained_ex_date_accrual").all()
-    assert (s.ret_gross_entitlement_basis == "single_period_gross_entitlement_ex_date_accrual").all()
+    lab = s.ret_gross_entitlement_basis[s.ret_gross_entitlement.notna()]
+    assert (lab == "single_link_gross_entitlement_ex_date_accrual").all()             # all one-session links here
+    assert (s.gross_entitlement_link_basis == "single_link_gross_entitlement_ex_date_accrual").all()
+    assert (s.index_basis == "hypothetical_reinvested_at_ex_date_close").all()
     assert "ret_total" not in s.columns and "tr_identified" not in s.columns       # no "total shareholder return" label
     unk = CA.entitlement_account(SER(rows, (), _vnd_params()), "E", S[1])
     assert unk.value_ratio.iloc[-2:].isna().all()                                  # unknown entitlement: account fails closed
@@ -1131,6 +1134,168 @@ def test_event_table_schema_and_pending_evidence(panel):
     assert (t.known_date <= S[200]).all()
     p = t[t.document_ids == "PEND"]
     assert list(p.ca_reasons) == ["EX_DATE_NOT_YET_OBSERVED"] and pd.isna(p.valid_until.iloc[0])
+
+
+# ================================================================ ASTRA second audit (7e19b9d): B1-B4, label, contract
+
+@pytest.mark.parametrize("vintage", ["caller_asserted_pit", "verified_per_row"])
+@pytest.mark.parametrize("with_kt", [False, True])
+@pytest.mark.parametrize("label", ["09:00:00", "00:00:01", "15:00:00", "23:59:59", "tz"])
+def test_astra2_b1_session_labels_must_be_date_only(vintage, with_kt, label):
+    """ASTRA B1: 09:00 row/calendar labels + 15:00 clock pushed the decision instant to midnight, so data available at
+    18:00 passed. Every time-bearing or timezone-aware label is now rejected before any clock arithmetic."""
+    rows = SC.make_symbol("Z", 0, 6, 50.0, 1)
+    off = pd.Timedelta(label) if label != "tz" else pd.Timedelta(0)
+    bad = rows.assign(date=(rows.date + off) if label != "tz" else rows.date.dt.tz_localize("Asia/Ho_Chi_Minh"))
+    extra = {"row_available_at": rows.date.dt.strftime("%Y-%m-%dT18:00:00+07:00")} if vintage == "verified_per_row" else {}
+    if with_kt:
+        extra["knowledge_time"] = rows.date.dt.strftime("%Y-%m-%d")
+    with pytest.raises(CA.InputProvenanceError, match="rows.date"):
+        CA.classify_asof(bad.assign(**extra), EVD(), sessions=S, params=PS, input_vintage=vintage)
+    cal = (S + off) if label != "tz" else S.tz_localize("Asia/Ho_Chi_Minh")
+    with pytest.raises(ValueError, match="sessions"):
+        CA.classify_asof(rows, EVD(), sessions=cal, params=PS, input_vintage="caller_asserted_pit")
+
+
+def test_astra2_b1_counterexample_and_other_labels():
+    rows = SC.make_symbol("Z", 0, 3, 50.0, 1)
+    nine = rows.assign(date=rows.date + pd.Timedelta(hours=9),
+                       row_available_at=rows.date.dt.strftime("%Y-%m-%dT18:00:00+07:00"))
+    with pytest.raises(CA.InputProvenanceError):                         # 7e19b9d: accepted, feature_safe = True
+        CA.classify_asof(nine, EVD(), sessions=S[:3] + pd.Timedelta(hours=9), params=PS, input_vintage="verified_per_row")
+    ok = rows.assign(row_available_at=rows.date.dt.strftime("%Y-%m-%dT14:59:59+07:00"))
+    assert CA.classify_asof(ok, EVD(), sessions=S, params=PS, input_vintage="verified_per_row").feature_safe.all()
+    late = rows.assign(row_available_at=rows.date.dt.strftime("%Y-%m-%dT15:00:01+07:00"))   # second-level offset
+    with pytest.raises(CA.InputProvenanceError, match="decision instant"):
+        CA.classify_asof(late, EVD(), sessions=S, params=PS, input_vintage="verified_per_row")
+    for bad in (rows.assign(date=pd.NaT), rows.assign(date="not-a-date")):
+        with pytest.raises(CA.InputProvenanceError, match="rows.date"):
+            CL(bad)
+    with pytest.raises(ValueError, match="cutoff"):
+        CA.event_table_asof(rows, EVD(), "2015-01-07 09:00", sessions=S, params=PS, input_vintage=IV)
+
+
+def _b2_series(no_trade=True):
+    """ASTRA B2: 100 -> 200 (reverse split m = 0.5 on the middle, no-trade session) -> 208."""
+    rows = manual("A", [100.0, 100.0, 200.0, 208.0], [100.0, 100.0, 200.0, 200.0],
+                  vols=[1000, 1000, 0 if no_trade else 1000, 1000])
+    return SER(rows, [SC.ev_row("RS", "A", S[2], "reverse_split", S[0], split_ratio=0.5)], _vnd_params())
+
+
+def test_astra2_b2_account_rejects_filtered_or_revised_histories():
+    s = _b2_series()
+    assert np.isclose(CA.entitlement_account(s, "A", S[1]).value_ratio.iloc[-1], 1.04)       # complete: +4%
+    with pytest.raises(CA.ClassificationIntegrityError):                # 7e19b9d: series[traded] gave +108%
+        CA.entitlement_account(s[s.traded], "A", S[1])
+    for bad in (s.assign(feature_safe=False), s.assign(pit_status="cutoff_vintage"),
+                s.assign(knowledge_time=S[3]), s.drop(columns="prev_date")):
+        with pytest.raises(CA.RevisionNotFeatureSafe):
+            CA.entitlement_account(bad, "A", S[1])
+    rev = CA.revision_series_at(manual("A", [100.0, 100.0, 200.0, 208.0], [100.0, 100.0, 200.0, 200.0]),
+                                EVD(), S[3], sessions=S, params=_vnd_params(), input_vintage=IV)
+    with pytest.raises(ValueError, match="retrospective"):
+        CA.entitlement_account(rev, "A", S[1])
+
+
+def test_astra2_b2_omitted_cash_dividend_row_is_rejected():
+    rows = manual("E", [100.0, 100.0, 90.0, 99.0], [100.0, 100.0, 90.0, 90.0])
+    s = SER(rows, [SC.ev_row("E1", "E", S[2], "cash_dividend", S[0], cash_vnd_per_share=10)], _vnd_params())
+    assert np.isclose(CA.entitlement_account(s, "E", S[1]).value_ratio.iloc[-1], 1.09)        # unchanged contract
+    with pytest.raises(CA.ClassificationIntegrityError):
+        CA.entitlement_account(s[s.date != S[2]], "E", S[1])
+    bad = s.copy(); bad.loc[bad.date == S[2], "close"] = 95.0                   # revised value after classification
+    with pytest.raises(CA.ClassificationIntegrityError):
+        CA.entitlement_account(bad, "E", S[1])
+
+
+def _b3_rows():
+    return [SC.ev_row("D1", "X", S[5], "cash_dividend", S[0], action="A0", cash_vnd_per_share=1000),
+            SC.ev_row("D1", "X", S[5], "cash_dividend", S[0], action="AC", supersedes="D2", cash_vnd_per_share=500),
+            SC.ev_row("D2", "X", S[6], "cash_dividend", S[0], action="A1", cash_vnd_per_share=700),
+            SC.ev_row("D2", "X", S[6], "cash_dividend", S[0], action="AC", supersedes="D1", cash_vnd_per_share=500)]
+
+
+def test_astra2_b3_cycle_rejected_in_every_permutation():
+    import itertools
+    rows = _b3_rows()
+    for perm in itertools.permutations(range(4)):                      # 7e19b9d accepted 18 of 24 orders
+        with pytest.raises(CA.CAEvidenceError, match="cycle"):
+            EVD([rows[i] for i in perm])
+
+
+def test_astra2_b3_valid_evidence_is_permutation_invariant():
+    import itertools
+    rows = one({30: SC.cash(2_000)})
+    ev = [SC.ev_row("D1", "X", E, "cash_dividend", S[10], action="ACT", cash_vnd_per_share=1500),
+          SC.ev_row("D2", "X", E, "cash_dividend", S[20], action="ACT", supersedes="D1", cash_vnd_per_share=2000),
+          SC.ev_row("D2", "X", S[40], "stock_split", S[20], action="SPL", split_ratio=2)]
+    ref = None
+    for perm in itertools.permutations(range(3)):
+        out = (SER(rows, [ev[i] for i in perm]), ET(rows, [ev[i] for i in perm], S[59]))
+        if ref is None:
+            ref = out
+            assert at(out[0], E).ca_state == CA.CONFIRMED
+        else:
+            assert_frame_equal(out[0], ref[0])
+            assert_frame_equal(out[1], ref[1])
+
+
+@pytest.mark.parametrize("typ,kw", [("stock_split", {"split_ratio": "inf"}), ("stock_split", {"split_ratio": "-inf"}),
+                                    ("reverse_split", {"split_ratio": "nan"}), ("cash_dividend", {"cash_vnd_per_share": "inf"}),
+                                    ("stock_dividend", {"stock_ratio": "inf"}), ("bonus_issue", {"stock_ratio": "nan"}),
+                                    ("rights_issue", {"rights_ratio": "inf", "rights_price_vnd": 1000}),
+                                    ("rights_issue", {"rights_ratio": 0.2, "rights_price_vnd": "inf"})])
+def test_astra2_b4_nonfinite_terms_rejected(typ, kw):
+    with pytest.raises(CA.CAEvidenceError):
+        EVD([SC.ev_row("NF", "X", E, typ, S[20], **kw)])
+
+
+def test_astra2_b4_extreme_terms_never_verified():
+    """7e19b9d: split_ratio = inf with B = 100, R = C = 0.01 was CONFIRMED with entitlement_verified = True. A finite
+    but extreme ratio (1e308) gives R* ~ 1e-306: not distinguishable from zero -> NOT_IDENTIFIED, never verified."""
+    for close in (0.01, 0.02):                          # R == C (uninformative path) and an informative close
+        rows = manual("I", [100.0, 100.0, close], [100.0, 100.0, 0.01])
+        for ratio in (1e308, 1e12):
+            r = at(SER(rows, [SC.ev_row("BIG", "I", S[2], "stock_split", S[0], split_ratio=ratio)]), S[2])
+            assert r.ca_state != CA.CONFIRMED and not r.entitlement_verified and np.isnan(r.entitlement_share_multiplier)
+            if close == 0.02:
+                assert r.ca_state == CA.NOT_IDENTIFIED and "IMPLIED_REFERENCE_INVALID" in r.ca_reasons
+    tiny = manual("T", [100.0, 100.0, 100.0], [100.0, 100.0, 100.0])
+    t = at(SER(tiny, [SC.ev_row("TN", "T", S[2], "stock_dividend", S[0], stock_ratio=1e-300)]), S[2])
+    assert t.ca_state == CA.CONFIRMED and np.isfinite(t.entitlement_share_multiplier)   # finite, valid -> allowed
+
+
+def test_astra2_b4_entitlement_guard_is_defence_in_depth():
+    """Even if a non-finite term bypassed validation, entitlements are never released or marked verified."""
+    for c in ({"groups": {"split"}, "m_split": np.inf, "s": 0.0, "D": 0.0},
+              {"groups": {"cash"}, "m_split": 1.0, "s": 0.0, "D": np.nan},
+              {"groups": {"stock"}, "m_split": 1.0, "s": -2.0, "D": 0.0}):
+        D, m, basis = CA._entitlements(c)
+        assert np.isnan(D) and np.isnan(m) and basis == ""
+
+
+def test_astra2_return_span_label_distinguishes_links_from_chains():
+    s = SER(SC.make_symbol("L", 0, 10, 50.0, 1, no_trade=(4,)))
+    one_link, chained = at(s, S[3]), at(s, S[5])
+    assert one_link.ret_span_sessions == 1 and one_link.ret_gross_entitlement_basis == "single_link_gross_entitlement_ex_date_accrual"
+    assert chained.ret_span_sessions == 2 and chained.ret_gross_entitlement_basis == "chained_links_hypothetical_reinvested_ex_date_close"
+    assert at(s, S[4]).ret_gross_entitlement_basis == ""                 # no return on the no-trade row
+    rows = manual("E", [100.0, 100.0, 90.0, 99.0], [100.0, 100.0, 90.0, 90.0])
+    e = SER(rows, [SC.ev_row("E1", "E", S[2], "cash_dividend", S[0], cash_vnd_per_share=10)], _vnd_params())
+    assert np.isclose(e.index_reinvested_hypothetical.iloc[3], 1.10)                       # index +10%
+    assert np.isclose(CA.entitlement_account(e, "E", S[1]).value_ratio.iloc[-1], 1.09)     # cash retained +9%
+
+
+def test_astra2_rights_rule_history_is_append_only():
+    v1 = _rules(_rule(effective_end="2015-06-30", end_known_date="2015-01-02", end_known_basis="synthetic"))
+    extension = _rules(_rule(effective_end="2015-12-31", end_known_date="2015-01-02", end_known_basis="synthetic"))
+    with pytest.raises(CA.CAEvidenceError, match="rewritten"):            # overwriting a known end is rejected
+        CA.assert_rights_rules_append_only(v1, extension)
+    with pytest.raises(CA.CAEvidenceError, match="removed"):
+        CA.assert_rights_rules_append_only(v1, _rules(_rule(rule_id="R9")))
+    appended = _rules(_rule(effective_end="2015-06-30", end_known_date="2015-01-02", end_known_basis="synthetic"),
+                      _rule(rule_id="RR1-EXT", effective_start="2015-07-01", public_date="2015-05-04"))
+    assert CA.assert_rights_rules_append_only(v1, appended).table.shape[0] == 2
 
 
 # ================================================================ legacy sources unchanged
