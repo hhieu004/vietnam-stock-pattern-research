@@ -677,6 +677,34 @@ def test_astra_f3_contradictory_upstream_provenance_is_rejected(upstream):
     assert ok.feature_safe.all() and (ok.input_vintage_basis == "caller_asserted").all()
 
 
+@pytest.mark.parametrize("vintage", ["caller_asserted_pit", "verified_per_row"])
+@pytest.mark.parametrize("kt,reason", [
+    ("{d}", None), ("{d} 00:00:00", None),                       # date-only session label (midnight) accepted
+    ("{d} 18:00", "time of day"),                                # GPT-6 325b336: same day, after the 15:00 decision
+    ("{d} 14:00", "time of day"),                                # same day, BEFORE the decision: still not a label
+    ("{d}T18:00:00+07:00", "row_available_at"),                  # timezone-aware: belongs in row_available_at
+    ("{d}T08:00:00Z", "row_available_at"),
+    ("{d}T00:00:00+07:00", "row_available_at"),                  # tz-aware midnight is an instant, not a label
+    ("not-a-date", "unparseable")])
+def test_gpt6_same_day_knowledge_time_is_a_date_label_not_truncated(vintage, kt, reason):
+    """Input knowledge_time is a DATE-ONLY session label. A same-date timestamp (even before the decision instant)
+    is rejected instead of being truncated to the date and relabelled feature-safe; availability instants belong in
+    row_available_at, which is checked against the decision instant. Both input-vintage modes."""
+    rows = SC.make_symbol("Z", 0, 10, 50.0, 1)
+    rows = rows.assign(knowledge_time=[kt.format(d=x.date()) for x in rows.date])
+    if vintage == "verified_per_row":
+        rows = rows.assign(row_available_at=rows.date.dt.strftime("%Y-%m-%dT14:00:00+07:00"))
+    call = lambda: CA.classify_asof(rows, EVD(), sessions=S, params=PS, input_vintage=vintage)  # noqa: E731
+    if reason is None:
+        out = call()
+        assert out.feature_safe.all() and (out.knowledge_time == out.date).all()
+    else:                                                        # rejected for the specific schema reason
+        with pytest.raises(CA.InputProvenanceError, match=reason):
+            call()
+        with pytest.raises(CA.InputProvenanceError, match=reason):
+            CA.build_pit_series(rows, EVD(), sessions=S, params=PS, input_vintage=vintage)
+
+
 def test_astra_f3_row_availability_and_same_row_revisions():
     rows = SC.make_symbol("Z", 0, 10, 50.0, 1)
     at_14 = rows.date.dt.strftime("%Y-%m-%dT14:00:00+07:00")

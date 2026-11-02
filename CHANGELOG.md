@@ -244,6 +244,26 @@ Econ4: absence 'unknown': identified=False gross=nan; assumed: basis=assumed_non
 
 C1–C9, E1 and the rights rules remain unapproved.
 
+### PR 4 remediation, follow-up (GPT-6 preliminary review of 325b336)
+
+**Finding: same-day, after-decision `knowledge_time` accepted.**
+- `_validate_provenance` compared `knowledge_time` with the row date after `.normalize()`. A same-date timestamp after the decision instant (`2015-01-05 18:00` with `decision_time_local = 15:00`) was therefore accepted, truncated and relabelled feature-safe.
+- This was reproduced under both `caller_asserted_pit` and `verified_per_row` before the fix.
+
+**Fix (schema made explicit).** An input `knowledge_time` is a **date-only session label**: `YYYY-MM-DD` or a naive midnight timestamp, equal to the row date.
+- A time of day (18:00, and also 14:00, before the decision instant) is **rejected, never truncated**.
+- So is any timezone-aware value, including a tz-aware midnight.
+- So is an unparseable value.
+- Availability instants belong in `row_available_at`, which is compared with the decision instant.
+- Documented in `docs/CORPORATE_ACTIONS_PIT.md` §1.
+
+**Test.** `test_gpt6_same_day_knowledge_time_is_a_date_label_not_truncated` has 9 label cases × 2 input-vintage modes, at `classify_asof` and `build_pit_series`. It asserts the specific rejection reason.
+
+**Mutation campaign rerun on the final code:** 37 mutants (the earlier 35 plus F3c, the 325b336 truncate-and-compare behaviour, and F3d, the timezone check removed).
+_Results are recorded in the follow-up commit after the run completes._
+
+**Rerun:** **544 passed, 4 skipped** (377 earlier + 167). The 4 skipped tests are the archival Phase 3A.1 tests that need excluded artefacts.
+
 ## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
 
 Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:

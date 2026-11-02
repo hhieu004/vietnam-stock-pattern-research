@@ -27,7 +27,18 @@ Module: `hoseqa/pit_corporate_actions.py`. Tests: `tests/test_pit_corporate_acti
 | Global ratio steps, post-event medians, whole-sample tolerances | Not implemented; mutants M1–M3 are caught |
 | `outputs/adj_events.csv` or any file | No I/O (static test) |
 | `final_*`, `retro_*`, `rev_*` columns | Rejected by every decision-time entry point |
-| Input rows with contradictory provenance (F3) | `InputProvenanceError`. Cases: `feature_safe` ≠ True; `pit_status` ≠ `decision_time`; `knowledge_time` ≠ row date; `row_available_at` after the session's decision instant; duplicate `(symbol, date)` vintages. |
+| Input rows with contradictory provenance (F3) | `InputProvenanceError`. Cases: `feature_safe` ≠ True; `pit_status` ≠ `decision_time`; `knowledge_time` not exactly the row's date label (see below); `row_available_at` after the session's decision instant; duplicate `(symbol, date)` vintages. |
+
+**Input provenance schema** (optional columns on price rows; validated, never overwritten):
+
+| Column | Type | Rule |
+|---|---|---|
+| `knowledge_time` | **Date-only session label**: `YYYY-MM-DD` or a naive midnight timestamp | Must equal the row date. A time of day (e.g. `2015-03-02 18:00`, **or even 14:00, before the decision instant**) or any timezone-aware value is **rejected, never truncated**. Availability instants do not belong here. |
+| `row_available_at` | ISO 8601 instant **with a UTC offset** | Must be ≤ the session's decision instant (`date + decision_time_local`, Asia/Ho_Chi_Minh). Required on every row when `input_vintage = verified_per_row`. |
+| `feature_safe` | bool | Must be True |
+| `pit_status` | str | Must be `decision_time` |
+
+The output's `knowledge_time` is the row date (session label), `feature_safe = True` is conditional on the input vintage, and `input_vintage_basis` records the asserted basis. These rules apply under both `caller_asserted_pit` and `verified_per_row`; `test_gpt6_same_day_knowledge_time_is_a_date_label_not_truncated` covers both modes.
 
 ## 2. Decision clock (F5)
 
@@ -262,7 +273,7 @@ Counterexamples were reproduced on `09ea70a` before editing (scratchpad script `
 |---|---|---|---|---|
 | F1 | Gap + venue change + R = C with a matching split document → `CONFIRMED`; split and tr components were 0 without a link | `REF_UNINFORMATIVE` is resolvable only as the sole flag (flags evaluated independently); every component requires `link` | `test_astra_f1_*` (4 combined flags × 2 policies; original counterexample; extra-session link) | Other flags are trusted as computed from the supplied rows |
 | F2 | Deleting the split row from 100 → 50 → 52 manufactured a −65.4% return | Adjacency is recomputed from `sessions`; the classified predecessor (date and close) is verified; interior loss raises `ClassificationIntegrityError` | `test_astra_f2_*` (deletion, revised close, stale `contiguous`, truncated head, shuffled order) | Integrity checks cover adjacency and predecessor close, not authenticity of the frame |
-| F3 | Rows with `feature_safe = False`, a later `knowledge_time` or `pit_status = cutoff_vintage` were relabelled feature-safe | Upstream provenance is validated, never overwritten; `row_available_at` is checked against the decision instant; `input_vintage` is required; duplicate vintages are rejected | `test_astra_f3_*` | Depends on truthful upstream metadata; `caller_asserted_pit` is labelled as such |
+| F3 | Rows with `feature_safe = False`, a later `knowledge_time` or `pit_status = cutoff_vintage` were relabelled feature-safe (and, found by GPT-6 on 325b336, a same-day after-decision `knowledge_time` such as 18:00 was truncated to the date) | Upstream provenance is validated, never overwritten; `knowledge_time` is a date-only label (time of day or timezone rejected); `row_available_at` is checked against the decision instant; `input_vintage` is required; duplicate vintages are rejected | `test_astra_f3_*`, `test_gpt6_same_day_knowledge_time_*` (both input-vintage modes) | Depends on truthful upstream metadata; `caller_asserted_pit` is labelled as such |
 | F4 | A later document created event-table membership dated before it (decision vintage of an ordinary row) | Vintage-local membership; pending vintages; `valid_until` capped at the cutoff | `test_astra_f4_*` (specific case; all cutoff pairs × 2 policies) | Projection invariance assumes the same rows ≤ t and calendar ≤ t in both tables |
 | F5 | A date-only document published on the ex-date confirmed the event at that session | Asia/Ho_Chi_Minh decision clock; timestamps with offset; date-only → next session | `test_astra_f5_*` (8 timestamp cases, explicit clock, validation, perturbation after the cutoff instant) | C9 not researched; one clock per call |
 | E1 | Cash + stock matched `B/(1+s) − D` and was `CONFIRMED` | Combined groups → `NOT_IDENTIFIED`; units defined per pre-event share | `test_astra_e1_*` | Combined events stay UNKNOWN until a verified formula exists |

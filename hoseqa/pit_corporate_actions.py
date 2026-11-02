@@ -80,6 +80,7 @@ APIS
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -492,8 +493,24 @@ def _validate_provenance(d: pd.DataFrame, params: CAParams, input_vintage: str) 
     if "pit_status" in d.columns and not (d.pit_status == "decision_time").all():
         raise InputProvenanceError("input rows with pit_status other than 'decision_time' (e.g. a revision vintage)")
     if "knowledge_time" in d.columns:
-        kt = pd.to_datetime(d.knowledge_time, errors="coerce")
-        if kt.isna().any() or (kt.dt.normalize() != d.date).any():
+        # Schema: an input knowledge_time is a DATE-ONLY session label (the decision session the row belongs to). A
+        # time-of-day or timezone is never truncated: availability instants belong in row_available_at, which is
+        # compared with the decision instant. Anything else is rejected (fail closed).
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)          # unparseable labels become NaT and are rejected
+                kt = pd.to_datetime(d.knowledge_time, errors="coerce")
+        except (ValueError, TypeError) as exc:
+            raise InputProvenanceError(f"input knowledge_time unparseable as a date-only label: {exc}") from None
+        if not pd.api.types.is_datetime64_any_dtype(kt) or getattr(kt.dt, "tz", None) is not None:
+            raise InputProvenanceError("input knowledge_time must be a date-only session label; put availability "
+                                       "timestamps in row_available_at")
+        if kt.isna().any():
+            raise InputProvenanceError("input knowledge_time missing or unparseable")
+        if (kt != kt.dt.normalize()).any():
+            raise InputProvenanceError("input knowledge_time carries a time of day: it must be a date-only session "
+                                       "label (use row_available_at for availability instants)")
+        if (kt != d.date).any():
             raise InputProvenanceError("input knowledge_time differs from the row date: later knowledge in the input")
     av = _timestamps(d.row_available_at.fillna(""), "row_available_at", InputProvenanceError)
     inst = _decision_instants(d.date, params)
