@@ -2,13 +2,17 @@
 
 All research findings, closed hypotheses (P2B, H2C-1, Phase 3B v1) and their results are unchanged. Original Phase 3A.1 sources are preserved in git history (commit `68e74e3`).
 
+## Point-in-time example and licence confirmation (2026-12-23)
+
+- Added a synthetic point-in-time walk-through, regression tests and contribution instructions. Research logic and data are unchanged.
+
 ## Public-release preparation (2026-12-23)
 
 Documentation and repository hygiene only. No code, test, metadata, research result or closed hypothesis is changed. No market data or holdout data was read.
 
 ### Added
 - `README.md` (English): purpose, current status, repository layout, what is not included (no market data), setup, how to run the tests, data-guard summary, disclaimer that this is not investment advice, licence pointer.
-- `LICENSE`: MIT, as a placeholder pending the owner's choice of licence.
+- Added the [MIT License](LICENSE). The project owner confirmed this choice on 2026-12-23.
 
 ### Changed
 - The previous `README.md` (cloud source handoff note) moved unchanged to `docs/CLOUD_SOURCE_HANDOFF.md`.

@@ -31,6 +31,35 @@ A research codebase that studies whether early price and volume structures in Vi
 
 The research pipeline therefore cannot be reproduced from this repository alone. See [`docs/DATA_MANIFEST.md`](docs/DATA_MANIFEST.md) for how guarded inputs are declared.
 
+## Try a point-in-time check
+
+Could a researcher have used a rule on Monday if the evidence was first published on Wednesday?
+
+From the repository root, run the example below. It needs only NumPy and pandas in your Python environment. All observations and rules are invented. It uses temporary files and ignores your market data directory.
+
+```bash
+python -m examples.pit_walkthrough
+```
+
+```text
+Observation dates returned at June 4: 2018-06-04
+Changed file rejected: True
+Session 2018-06-04 | as of 2018-06-04 | UNKNOWN_NO_RULE | unknown
+Session 2018-06-04 | as of 2018-06-06 | OK | 5%
+```
+
+The first check reads two dated observations through [hoseguard](hoseguard/) and returns only Monday's row at Monday's cutoff. A same-size file revision invalidates the earlier validation.
+
+The second check uses the [price-limit lookup](hoseqa/pit_price_limits.py) twice for the **same session**. Wednesday's information can explain Monday retrospectively. A Monday backtest must keep the value unknown. The 5% figure and policy choices illustrate the code only. They make no claim about historical exchange rules.
+
+To move publication to June 7, run this variation of [the example](examples/pit_walkthrough.py). Both lookups should be unknown.
+
+```bash
+python -c "from examples.pit_walkthrough import publication_demo; print(publication_demo('2018-06-07').state.tolist())"
+```
+
+The [tests](tests/test_pit_walkthrough.py) cover both cases. See [CONTRIBUTING.md](CONTRIBUTING.md) to report a discrepancy or suggest another case.
+
 ## Setup
 
 Python 3.13 is used in CI.
