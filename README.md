@@ -1,28 +1,68 @@
-# Vietnam Stock Pattern Discovery — cloud source handoff
+# Vietnam Stock Pattern Discovery
 
-**Source-only handoff for Phase 3A.1 PIT remediation. NOT a validated PIT pipeline.**
+A research codebase that studies whether early price and volume structures in Vietnamese stocks (HOSE and HNX) carry information about later substantial price advances, under strict point-in-time (PIT) discipline.
 
-This repository snapshot was assembled from Claude's historical Phase 2B, 2C, 3A and 3A.1 code archives. The current Phase 3A.1 sources are preserved byte-for-byte. The package deliberately excludes all stock price records, precomputed QA outputs, adjusted corporate-action event files, model scores, predictions, logs and holdout rows.
+> **Not investment advice.** This is a personal research project. Nothing in this repository is a recommendation to buy or sell any security, and no result here has been shown to make money. See [Disclaimer](#disclaimer).
 
-Current research status: Phase 2B and Phase 2D (H2C-1) NO-GO, Phase 3B not authorized, holdout from 2024-01-01 onward locked. Historical QA remains non-PIT. See `docs/REVIEW_NOTES_PHASE3A1.md`.
+## Status
 
-**This package alone CANNOT reproduce Phase 3A.1 runs:** large historical inputs, Phase 0 pre-2024 derived outputs, and the 2026-origin industry snapshot are intentionally excluded. Do not fake missing inputs or replace them with data from 2024 onward.
+- Phases 0 to 3A are complete. Their main finding so far is negative: historical upward price events can be identified after the fact, but the predictive models tested have **not** shown reliable value over strong simple baselines (Phase 2B: NO-GO; Phase 2D hypothesis H2C-1: closed).
+- Current work is **Phase 3A.1 infrastructure remediation**: fixing point-in-time defects in data quality checks, exchange membership, regulatory price limits and corporate actions before any new prediction work.
+- Data from 2024-01-01 onward is a locked holdout and is not used.
+- The research rules for contributors and coding agents are in [`CLAUDE.md`](CLAUDE.md). The full change history, including negative results, is in [`CHANGELOG.md`](CHANGELOG.md).
 
-Before any run, configure the code to accept a research-data directory containing **only pre-2024 records**, and audit every file read. Do not execute the historical code blindly: some scripts retain hard-coded local paths or old non-PIT dependencies. `scripts/phase3a1_qa.py` currently consumes a raw SQLite at an absolute path defined in `hoseguard`; `phase3a1_build.py` also expects an EasyStock directory outside the repo.
+## What is in this repository
 
-### Approved first tasks for Claude Code
+| Path | Contents |
+|---|---|
+| `hoseguard/` | Fail-closed input guard: research inputs are read only through a SHA-256 data manifest, and rows after the research cutoff are refused. |
+| `hoseqa/` | Data quality checks, PIT calendar calibration, dated price-limit regimes, corporate-action handling. |
+| `hosemeta/` | Exchange membership evidence, VNX Allshare snapshots, price-limit metadata, industry mapping. |
+| `hosefeat/`, `hoseevents/` | Feature and event kernels used in earlier phases. |
+| `scripts/` | Historical phase scripts, preserved as they were run. Several expect local data paths and are not runnable from this repository alone. |
+| `metadata/` | Small, hand-reviewed metadata tables (exchange transfers, price-limit and tick-size regimes) with a public source link for each row. |
+| `config/` | QA thresholds and the research ledger. |
+| `docs/` | Design notes, audit plans and review notes. |
+| `tests/` | Tests that run on synthetic data only. |
 
-1. Inspect `docs/REVIEW_NOTES_PHASE3A1.md` and `CLAUDE.md` (the latter already exists in the GitHub repository and should not be replaced).
-2. Design and implement a point-in-time, expanding-window Phase 0 QA recalibration without changing prediction hypotheses or thresholds for market-event detection.
-3. Make corporate-action event input paths explicit at each cutoff; never use a global `outputs/adj_events.csv` created from all data.
-4. Ensure `ev_public <= date` when using dated membership evidence, or clearly separate retroactively reconstructed historical public facts from documents published later.
-5. Add synthetic tests for end-to-end truncation (including metadata and QA), with one verified fail-closed data boundary; do not report a full-scale pass until the necessary pre-2024 inputs are available.
-6. Produce a PR and a concise data-dependency manifest; no Phase 3B runs.
+## What is NOT in this repository
 
-### Important
+**No market price data is included.** Daily prices, volumes, corporate-action files, model scores and outputs are kept outside the repository and are excluded by `.gitignore`. The original research used data obtained from third-party Vietnamese market data sources (for example CafeF and EasyStock exports, and a Vietcap industry snapshot) under their own terms. That data is not redistributed here. Anyone who wants to run the full pipeline needs to obtain their own data and comply with the provider's terms.
 
-Keep research data outside GitHub. Ignore rules already exist in the target repository. Ensure metadata CSVs can be committed via narrowly scoped `.gitignore` exceptions, never by unignoring all CSV files.
+The research pipeline therefore cannot be reproduced from this repository alone. See [`docs/DATA_MANIFEST.md`](docs/DATA_MANIFEST.md) for how guarded inputs are declared.
 
-### Guarded inputs (PR 1)
+## Setup
 
-Research inputs are read only through `hoseguard`. Inputs must sit in `HOSE_DATA_DIR` and be listed in a `data_manifest.json`. They must be pre-trimmed to rows dated on or before 2023-12-29. The guard refuses any non-compliant file; it does not filter it. See `docs/DATA_MANIFEST.md` and `CHANGELOG.md`.
+Python 3.13 is used in CI.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Library versions are not pinned yet (see the note in `requirements.txt`).
+
+## Running the tests
+
+The tests use synthetic data only and need no data directory:
+
+```bash
+HOSE_DATA_DIR="" python -m pytest -q -rs tests/
+```
+
+A few archival tests need excluded artefacts and are reported as skipped. The same command runs in GitHub Actions on every pull request (`.github/workflows/tests.yml`).
+
+## Using real data
+
+Research inputs must sit in a directory outside the repository, named by the `HOSE_DATA_DIR` environment variable, and be listed in a `data_manifest.json` there. Inputs must already be trimmed so that no row is dated after 2023-12-29; the guard refuses a file that is not, rather than filtering it. Details: [`docs/DATA_MANIFEST.md`](docs/DATA_MANIFEST.md).
+
+## Disclaimer
+
+This repository is provided for research and educational purposes only. It is not financial, investment, legal or tax advice, and it is not an offer or solicitation to trade any security. Past patterns in market data do not guarantee future results. The metadata tables were compiled from public news and broker notices, and many rows are labelled `SECONDARY` or `UNVERIFIED`; check original regulatory documents before relying on them. Use at your own risk.
+
+This is a personal project and is not affiliated with, or endorsed by, any employer, exchange, broker or data provider.
+
+## Licence
+
+See [`LICENSE`](LICENSE).
