@@ -2,6 +2,26 @@
 
 All research findings, closed hypotheses (P2B, H2C-1, Phase 3B v1) and their results are unchanged. Original Phase 3A.1 sources are preserved in git history (commit `68e74e3`).
 
+## Public-release preparation (2026-12-23)
+
+Documentation and repository hygiene only. No code, test, metadata, research result or closed hypothesis is changed. No market data or holdout data was read.
+
+### Added
+- `README.md` (English): purpose, current status, repository layout, what is not included (no market data), setup, how to run the tests, data-guard summary, disclaimer that this is not investment advice, licence pointer.
+- `LICENSE`: MIT, as a placeholder pending the owner's choice of licence.
+
+### Changed
+- The previous `README.md` (cloud source handoff note) moved unchanged to `docs/CLOUD_SOURCE_HANDOFF.md`.
+- `.gitignore`: more data, credential, Python build, editor and OS patterns (`ext/`, `vci_raw/`, `data_manifest.json`, `*.feather`, `*.h5`, `*.jsonl`, `*.xls`, `*.p12`, `secrets.*`, `credentials*.json`, `*.log`, caches, `.DS_Store` and others). The narrow exceptions for reviewed metadata CSVs are unchanged.
+
+### Pre-release review (all branches and full history, 32 commits)
+- No API keys, tokens, passwords, private keys or `.env` files found.
+- Commit authors use GitHub no-reply addresses only.
+- No market price data, outputs or holdout rows were ever committed; committed data is limited to the small metadata tables under `metadata/` and `config/`, each row with a public source link.
+
+### Not verified
+- Tests were not run in this session (the research libraries are not installed here); they run in CI on the pull request.
+
 ## PR 3 — regulatory price-limit regimes, PIT lookup and safe band diagnostics (2026-10-31)
 
 Scope approved by the user after PR 2 was merged (`76104f5`). This PR uses synthetic OHLCV only, plus public regulatory references. It does not touch:

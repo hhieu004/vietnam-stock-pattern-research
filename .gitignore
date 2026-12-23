@@ -4,6 +4,14 @@ data/
 datasets/
 raw_data/
 holdout/
+ext/
+vci_raw/
+data_manifest.json
+*.feather
+*.h5
+*.hdf5
+*.jsonl
+*.xls
 *.csv
 *.parquet
 *.sqlite
@@ -18,16 +26,36 @@ holdout/
 .env.*
 *.pem
 *.key
+*.p12
+*.pfx
+secrets.*
+credentials*.json
 
 # Python
 .venv/
+venv/
 __pycache__/
 *.pyc
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.ipynb_checkpoints/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
 
 # Generated outputs
 outputs/
 logs/
+*.log
 
 # Allow reviewed historical exchange metadata only
 !metadata/exchange_records_verified.csv
